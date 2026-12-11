@@ -1,0 +1,29 @@
+# Every limit for shortlink lives in this file.
+#
+# "defaults" applies everywhere. "production" only lists what changes when
+# SHORTLINK_ENV=production; anything it leaves out keeps the default value.
+# Durations use Go syntax, for example 500ms, 10s, 5m or 24h.
+# Unknown keys are rejected at startup, so a typo can't quietly disable a limit.
+
+defaults:
+  server:
+    # Cut off clients that send headers or bodies too slowly (slowloris).
+    read_header_timeout: 5s
+    read_timeout: 10s
+    write_timeout: 10s
+    idle_timeout: 60s
+    # Time given to in-flight requests to finish when the server stops.
+    shutdown_timeout: 10s
+    max_header_bytes: 16384
+
+  database:
+    max_conns: 10
+    # Idle connections are closed so Neon can scale to zero when the site is quiet.
+    max_conn_idle_time: 1m
+    # How long /readyz waits for the database before reporting it unavailable.
+    ready_check_timeout: 2s
+
+production:
+  database:
+    # Keep the pool small on the free tier.
+    max_conns: 5

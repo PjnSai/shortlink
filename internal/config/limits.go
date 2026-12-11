@@ -1,0 +1,109 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type Limits struct {
+	Server   ServerLimits   `yaml:"server"`
+	Database DatabaseLimits `yaml:"database"`
+}
+
+type ServerLimits struct {
+	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
+	ReadTimeout       time.Duration `yaml:"read_timeout"`
+	WriteTimeout      time.Duration `yaml:"write_timeout"`
+	IdleTimeout       time.Duration `yaml:"idle_timeout"`
+	ShutdownTimeout   time.Duration `yaml:"shutdown_timeout"`
+	MaxHeaderBytes    int           `yaml:"max_header_bytes"`
+}
+
+type DatabaseLimits struct {
+	MaxConns          int32         `yaml:"max_conns"`
+	MaxConnIdleTime   time.Duration `yaml:"max_conn_idle_time"`
+	ReadyCheckTimeout time.Duration `yaml:"ready_check_timeout"`
+}
+
+type limitsFile struct {
+	Defaults   yaml.Node `yaml:"defaults"`
+	Production yaml.Node `yaml:"production"`
+}
+
+func parseLimits(data []byte, env string) (Limits, error) {
+	var file limitsFile
+	if err := decodeStrict(data, &file); err != nil {
+		return Limits{}, err
+	}
+	if file.Defaults.IsZero() {
+		return Limits{}, errors.New("missing defaults section")
+	}
+
+	var l Limits
+	if err := decodeNode(&file.Defaults, &l); err != nil {
+		return Limits{}, fmt.Errorf("defaults: %w", err)
+	}
+	if env == EnvProduction && !file.Production.IsZero() {
+		// Decoding over the defaults only replaces the keys production sets.
+		if err := decodeNode(&file.Production, &l); err != nil {
+			return Limits{}, fmt.Errorf("production: %w", err)
+		}
+	}
+	if err := l.validate(); err != nil {
+		return Limits{}, err
+	}
+	return l, nil
+}
+
+func (l Limits) validate() error {
+	var errs []error
+	positive := func(name string, d time.Duration) {
+		if d <= 0 {
+			errs = append(errs, fmt.Errorf("%s must be greater than zero", name))
+		}
+	}
+
+	positive("server.read_header_timeout", l.Server.ReadHeaderTimeout)
+	positive("server.read_timeout", l.Server.ReadTimeout)
+	positive("server.write_timeout", l.Server.WriteTimeout)
+	positive("server.idle_timeout", l.Server.IdleTimeout)
+	positive("server.shutdown_timeout", l.Server.ShutdownTimeout)
+	if l.Server.MaxHeaderBytes <= 0 {
+		errs = append(errs, errors.New("server.max_header_bytes must be greater than zero"))
+	}
+
+	if l.Database.MaxConns < 1 {
+		errs = append(errs, errors.New("database.max_conns must be at least 1"))
+	}
+	positive("database.max_conn_idle_time", l.Database.MaxConnIdleTime)
+	positive("database.ready_check_timeout", l.Database.ReadyCheckTimeout)
+
+	return errors.Join(errs...)
+}
+
+// decodeStrict rejects unknown keys, so a typo in the file fails loudly
+// instead of silently leaving a limit at zero.
+func decodeStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("file is empty")
+		}
+		return err
+	}
+	return nil
+}
+
+func decodeNode(node *yaml.Node, out any) error {
+	data, err := yaml.Marshal(node)
+	if err != nil {
+		return err
+	}
+	return decodeStrict(data, out)
+}
