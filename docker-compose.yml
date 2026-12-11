@@ -1,0 +1,45 @@
+name: shortlink
+
+# Start with: docker compose --env-file <path to your env file> up -d
+# Ports are bound to 127.0.0.1 so nothing else on your network can reach them.
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: shortlink
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in your env file}
+      SHORTLINK_MIGRATOR_PASSWORD: ${SHORTLINK_MIGRATOR_PASSWORD:?set SHORTLINK_MIGRATOR_PASSWORD in your env file}
+      SHORTLINK_APP_PASSWORD: ${SHORTLINK_APP_PASSWORD:?set SHORTLINK_APP_PASSWORD in your env file}
+    ports:
+      - "127.0.0.1:5532:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shortlink"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?set REDIS_PASSWORD in your env file}
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    ports:
+      - "127.0.0.1:6530:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
