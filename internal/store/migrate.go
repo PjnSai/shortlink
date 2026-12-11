@@ -21,7 +21,7 @@ func Migrate(ctx context.Context, databaseURL, command string, out io.Writer) er
 	if err != nil {
 		return errors.New("MIGRATE_DATABASE_URL could not be parsed")
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	if err != nil {
@@ -32,17 +32,17 @@ func Migrate(ctx context.Context, databaseURL, command string, out io.Writer) er
 	case "up":
 		results, err := provider.Up(ctx)
 		for _, r := range results {
-			fmt.Fprintf(out, "applied %s (%s)\n", r.Source.Path, r.Duration.Round(time.Millisecond))
+			_, _ = fmt.Fprintf(out, "applied %s (%s)\n", r.Source.Path, r.Duration.Round(time.Millisecond))
 		}
 		if err == nil && len(results) == 0 {
-			fmt.Fprintln(out, "nothing to apply")
+			_, _ = fmt.Fprintln(out, "nothing to apply")
 		}
 		return err
 
 	case "down":
 		r, err := provider.Down(ctx)
 		if r != nil && err == nil {
-			fmt.Fprintf(out, "rolled back %s\n", r.Source.Path)
+			_, _ = fmt.Fprintf(out, "rolled back %s\n", r.Source.Path)
 		}
 		return err
 
@@ -56,7 +56,7 @@ func Migrate(ctx context.Context, databaseURL, command string, out io.Writer) er
 			if s.State == goose.StateApplied {
 				state = "applied " + s.AppliedAt.Format(time.RFC3339)
 			}
-			fmt.Fprintf(out, "%-32s %s\n", s.Source.Path, state)
+			_, _ = fmt.Fprintf(out, "%-32s %s\n", s.Source.Path, state)
 		}
 		return nil
 

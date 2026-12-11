@@ -49,7 +49,7 @@ func load(getenv func(string) string) (Config, error) {
 	}
 
 	path := valueOr(getenv("LIMITS_FILE"), "config/limits.yaml")
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // path comes from the operator's own LIMITS_FILE setting
 	if err != nil {
 		return Config{}, fmt.Errorf("reading limits file: %w", err)
 	}

@@ -67,7 +67,7 @@ func connect(t *testing.T, databaseURL string) *pgx.Conn {
 	if err != nil {
 		t.Fatalf("connecting: %v", err)
 	}
-	t.Cleanup(func() { conn.Close(context.Background()) })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn
 }
 
