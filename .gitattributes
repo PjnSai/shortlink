@@ -1,0 +1,5 @@
+* text=auto
+
+# The init script runs inside a Linux container, where Windows line endings break it.
+*.sh text eol=lf
+*.ps1 text eol=crlf
