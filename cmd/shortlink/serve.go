@@ -6,13 +6,28 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/PjnSai/shortlink/internal/codegen"
 	"github.com/PjnSai/shortlink/internal/config"
 	"github.com/PjnSai/shortlink/internal/httpapi"
 	"github.com/PjnSai/shortlink/internal/store"
+	"github.com/PjnSai/shortlink/internal/validate"
 )
 
 func serve(ctx context.Context, logger *slog.Logger) error {
 	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	codes, err := codegen.New(cfg.CodegenKey)
+	if err != nil {
+		return err
+	}
+	blocked, err := validate.LoadBlocklist(cfg.BlocklistFile)
+	if err != nil {
+		return err
+	}
+	urls, err := validate.New(cfg.Limits.Links.MaxURLLength, cfg.PublicHost, blocked)
 	if err != nil {
 		return err
 	}
@@ -25,8 +40,19 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 
 	limits := cfg.Limits.Server
 	srv := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           httpapi.NewRouter(logger, pool, cfg.Limits.Database.ReadyCheckTimeout),
+		Addr: cfg.HTTPAddr,
+		Handler: httpapi.NewRouter(httpapi.Deps{
+			Logger:         logger,
+			DB:             pool,
+			Links:          store.NewLinks(pool),
+			Codes:          codes,
+			URLs:           urls,
+			BaseURL:        cfg.PublicBaseURL,
+			Production:     cfg.Env == config.EnvProduction,
+			ReadyTimeout:   cfg.Limits.Database.ReadyCheckTimeout,
+			MaxBodyBytes:   cfg.Limits.HTTP.MaxBodyBytes,
+			CreateAttempts: cfg.Limits.Links.CreateAttempts,
+		}),
 		ReadHeaderTimeout: limits.ReadHeaderTimeout,
 		ReadTimeout:       limits.ReadTimeout,
 		WriteTimeout:      limits.WriteTimeout,
@@ -36,7 +62,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("listening", "addr", cfg.HTTPAddr, "env", cfg.Env)
+		logger.Info("listening", "addr", cfg.HTTPAddr, "env", cfg.Env, "base_url", cfg.PublicBaseURL)
 		errCh <- srv.ListenAndServe()
 	}()
 
