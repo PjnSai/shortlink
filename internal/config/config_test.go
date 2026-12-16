@@ -17,6 +17,11 @@ defaults:
     idle_timeout: 60s
     shutdown_timeout: 10s
     max_header_bytes: 16384
+  http:
+    max_body_bytes: 4096
+  links:
+    max_url_length: 2048
+    create_attempts: 5
   database:
     max_conns: 10
     max_conn_idle_time: 1m
@@ -28,8 +33,20 @@ production:
     max_conns: 5
 `
 
+// 64 hex characters, the shortest key accepted.
+const testCodegenKey = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+// fakeEnv adds a valid CODEGEN_KEY unless the test sets one itself.
 func fakeEnv(vars map[string]string) func(string) string {
-	return func(key string) string { return vars[key] }
+	return func(key string) string {
+		if v, ok := vars[key]; ok {
+			return v
+		}
+		if key == "CODEGEN_KEY" {
+			return testCodegenKey
+		}
+		return ""
+	}
 }
 
 func writeLimits(t *testing.T, content string) string {
@@ -119,6 +136,9 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"negative duration", strings.Replace(validLimits, "max_conn_idle_time: 1m", "max_conn_idle_time: -1m", 1), "database.max_conn_idle_time"},
 		{"no connections", strings.Replace(validLimits, "max_conns: 10", "max_conns: 0", 1), "database.max_conns"},
 		{"missing value", strings.Replace(validLimits, "    ready_check_timeout: 2s\n", "", 1), "database.ready_check_timeout"},
+		{"zero body limit", strings.Replace(validLimits, "max_body_bytes: 4096", "max_body_bytes: 0", 1), "http.max_body_bytes"},
+		{"url length over the database limit", strings.Replace(validLimits, "max_url_length: 2048", "max_url_length: 4096", 1), "links.max_url_length"},
+		{"no create attempts", strings.Replace(validLimits, "create_attempts: 5", "create_attempts: 0", 1), "links.create_attempts"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -181,9 +201,10 @@ func TestLoadRejectsBadEnvironment(t *testing.T) {
 
 func TestProductionAcceptsTLS(t *testing.T) {
 	_, err := load(fakeEnv(map[string]string{
-		"SHORTLINK_ENV": EnvProduction,
-		"DATABASE_URL":  "postgres://u:p@host/db?sslmode=verify-full",
-		"LIMITS_FILE":   writeLimits(t, validLimits),
+		"SHORTLINK_ENV":   EnvProduction,
+		"DATABASE_URL":    "postgres://u:p@host/db?sslmode=verify-full",
+		"PUBLIC_BASE_URL": "https://sho.rt",
+		"LIMITS_FILE":     writeLimits(t, validLimits),
 	}))
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -219,5 +240,87 @@ func TestMigrateURL(t *testing.T) {
 	got, err := migrateURL(fakeEnv(map[string]string{"MIGRATE_DATABASE_URL": "postgres://m:p@host/db"}))
 	if err != nil || got != "postgres://m:p@host/db" {
 		t.Errorf("valid URL: got %q, %v", got, err)
+	}
+}
+
+func TestLoadNewLinkSettings(t *testing.T) {
+	cfg, err := load(fakeEnv(map[string]string{
+		"DATABASE_URL": "postgres://u:p@host/db",
+		"LIMITS_FILE":  writeLimits(t, validLimits),
+	}))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(cfg.CodegenKey) != 32 || cfg.CodegenKey[31] != 0x1f {
+		t.Errorf("CodegenKey not decoded from hex: %x", cfg.CodegenKey)
+	}
+	if cfg.PublicBaseURL != "http://localhost:8530" || cfg.PublicHost != "localhost" {
+		t.Errorf("base URL = %q host = %q", cfg.PublicBaseURL, cfg.PublicHost)
+	}
+	if cfg.BlocklistFile != "config/blocked-domains.txt" {
+		t.Errorf("BlocklistFile = %q", cfg.BlocklistFile)
+	}
+	if cfg.Limits.HTTP.MaxBodyBytes != 4096 || cfg.Limits.Links.MaxURLLength != 2048 || cfg.Limits.Links.CreateAttempts != 5 {
+		t.Errorf("link limits = %+v %+v", cfg.Limits.HTTP, cfg.Limits.Links)
+	}
+}
+
+func TestPublicBaseURL(t *testing.T) {
+	tests := []struct {
+		raw, env  string
+		wantBase  string
+		wantHost  string
+		wantError string
+	}{
+		{"https://Sho.RT/", EnvProduction, "https://sho.rt", "sho.rt", ""},
+		{"http://127.0.0.1:8530", EnvLocal, "http://127.0.0.1:8530", "127.0.0.1", ""},
+		{"", EnvProduction, "", "", "required in production"},
+		{"http://sho.rt", EnvProduction, "", "", "https in production"},
+		{"ftp://sho.rt", EnvLocal, "", "", "no path"},
+		{"https://sho.rt/app", EnvLocal, "", "", "no path"},
+		{"https://sho.rt/?x=1", EnvLocal, "", "", "no path"},
+		{"https://user@sho.rt", EnvLocal, "", "", "no path"},
+		{"sho.rt", EnvLocal, "", "", "no path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw+" "+tt.env, func(t *testing.T) {
+			base, host, err := parseBaseURL(tt.raw, tt.env)
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("error = %v, want one mentioning %q", err, tt.wantError)
+				}
+				return
+			}
+			if err != nil || base != tt.wantBase || host != tt.wantHost {
+				t.Errorf("got %q %q %v", base, host, err)
+			}
+		})
+	}
+}
+
+func TestCodegenKeyRules(t *testing.T) {
+	const secretish = "a1b2c3d4e5f6"
+	tests := []struct {
+		name, key, wantErr string
+	}{
+		{"missing", "", "CODEGEN_KEY is required"},
+		{"not hex", strings.Repeat("zz", 32), "must be hex"},
+		{"too short", strings.Repeat("ab", 31), "at least 64 hex characters"},
+		{"odd length", secretish + "f", "must be hex"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := load(fakeEnv(map[string]string{
+				"DATABASE_URL": "postgres://u:p@host/db",
+				"LIMITS_FILE":  writeLimits(t, validLimits),
+				"CODEGEN_KEY":  tt.key,
+			}))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want one mentioning %q", err, tt.wantErr)
+			}
+			if tt.key != "" && strings.Contains(err.Error(), tt.key) {
+				t.Errorf("error leaks the key: %v", err)
+			}
+		})
 	}
 }

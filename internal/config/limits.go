@@ -12,7 +12,21 @@ import (
 
 type Limits struct {
 	Server   ServerLimits   `yaml:"server"`
+	HTTP     HTTPLimits     `yaml:"http"`
+	Links    LinkLimits     `yaml:"links"`
 	Database DatabaseLimits `yaml:"database"`
+}
+
+type HTTPLimits struct {
+	MaxBodyBytes int64 `yaml:"max_body_bytes"`
+}
+
+// MaxStoredURLLength is the CHECK constraint on links.target_url.
+const MaxStoredURLLength = 2048
+
+type LinkLimits struct {
+	MaxURLLength   int `yaml:"max_url_length"`
+	CreateAttempts int `yaml:"create_attempts"`
 }
 
 type ServerLimits struct {
@@ -75,6 +89,16 @@ func (l Limits) validate() error {
 	positive("server.shutdown_timeout", l.Server.ShutdownTimeout)
 	if l.Server.MaxHeaderBytes <= 0 {
 		errs = append(errs, errors.New("server.max_header_bytes must be greater than zero"))
+	}
+
+	if l.HTTP.MaxBodyBytes <= 0 {
+		errs = append(errs, errors.New("http.max_body_bytes must be greater than zero"))
+	}
+	if l.Links.MaxURLLength < 1 || l.Links.MaxURLLength > MaxStoredURLLength {
+		errs = append(errs, fmt.Errorf("links.max_url_length must be between 1 and %d (the database limit)", MaxStoredURLLength))
+	}
+	if l.Links.CreateAttempts < 1 {
+		errs = append(errs, errors.New("links.create_attempts must be at least 1"))
 	}
 
 	if l.Database.MaxConns < 1 {

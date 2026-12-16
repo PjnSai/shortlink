@@ -2,10 +2,12 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 )
 
 const (
@@ -13,11 +15,20 @@ const (
 	EnvProduction = "production"
 )
 
+// MinCodegenKeyBytes matches codegen.MinKeyLength.
+const MinCodegenKeyBytes = 32
+
 type Config struct {
 	Env         string
 	HTTPAddr    string
 	DatabaseURL string
-	Limits      Limits
+	// PublicBaseURL is the address people use to reach the service, with no
+	// trailing slash. Short links are built from it.
+	PublicBaseURL string
+	PublicHost    string
+	CodegenKey    []byte
+	BlocklistFile string
+	Limits        Limits
 }
 
 func Load() (Config, error) {
@@ -32,9 +43,10 @@ func MigrateDatabaseURL() (string, error) {
 
 func load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Env:         valueOr(getenv("SHORTLINK_ENV"), EnvLocal),
-		HTTPAddr:    valueOr(getenv("HTTP_ADDR"), "127.0.0.1:8530"),
-		DatabaseURL: getenv("DATABASE_URL"),
+		Env:           valueOr(getenv("SHORTLINK_ENV"), EnvLocal),
+		HTTPAddr:      valueOr(getenv("HTTP_ADDR"), "127.0.0.1:8530"),
+		DatabaseURL:   getenv("DATABASE_URL"),
+		BlocklistFile: valueOr(getenv("BLOCKLIST_FILE"), "config/blocked-domains.txt"),
 	}
 
 	var errs []error
@@ -42,6 +54,13 @@ func load(getenv func(string) string) (Config, error) {
 		errs = append(errs, err)
 	}
 	if err := checkDatabaseURL("DATABASE_URL", cfg.DatabaseURL, cfg.Env); err != nil {
+		errs = append(errs, err)
+	}
+	var err error
+	if cfg.CodegenKey, err = parseCodegenKey(getenv("CODEGEN_KEY")); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.PublicBaseURL, cfg.PublicHost, err = parseBaseURL(getenv("PUBLIC_BASE_URL"), cfg.Env); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
@@ -96,6 +115,39 @@ func checkDatabaseURL(name, raw, env string) error {
 		}
 	}
 	return nil
+}
+
+// parseCodegenKey never puts the key in its errors.
+func parseCodegenKey(raw string) ([]byte, error) {
+	if raw == "" {
+		return nil, errors.New("CODEGEN_KEY is required")
+	}
+	key, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil, errors.New("CODEGEN_KEY must be hex")
+	}
+	if len(key) < MinCodegenKeyBytes {
+		return nil, fmt.Errorf("CODEGEN_KEY must be at least %d hex characters (%d bytes)", 2*MinCodegenKeyBytes, MinCodegenKeyBytes)
+	}
+	return key, nil
+}
+
+func parseBaseURL(raw, env string) (base, host string, err error) {
+	if raw == "" {
+		if env == EnvProduction {
+			return "", "", errors.New("PUBLIC_BASE_URL is required in production")
+		}
+		raw = "http://localhost:8530"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
+		return "", "", errors.New("PUBLIC_BASE_URL must look like https://example.com, with no path")
+	}
+	if env == EnvProduction && u.Scheme != "https" {
+		return "", "", errors.New("PUBLIC_BASE_URL must use https in production")
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host), strings.ToLower(u.Hostname()), nil
 }
 
 func valueOr(v, fallback string) string {
