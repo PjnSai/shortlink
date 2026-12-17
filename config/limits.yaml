@@ -16,6 +16,18 @@ defaults:
     shutdown_timeout: 10s
     max_header_bytes: 16384
 
+  http:
+    # Largest request body accepted. Anything bigger gets 413.
+    max_body_bytes: 4096
+
+  links:
+    # Longest link that can be shortened, in bytes. 2048 is also the
+    # database limit, so this can be lowered but not raised.
+    max_url_length: 2048
+    # Fresh ids tried when a generated code is reserved or already taken.
+    # Either should be rare; this stops a bug from looping forever.
+    create_attempts: 5
+
   database:
     max_conns: 10
     # Idle connections are closed so Neon can scale to zero when the site is quiet.

@@ -7,6 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/PjnSai/shortlink/internal/codegen"
+	"github.com/PjnSai/shortlink/internal/store"
+	"github.com/PjnSai/shortlink/internal/validate"
 )
 
 // Pinger is the part of the database pool the health checks need.
@@ -14,11 +18,50 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
-func NewRouter(logger *slog.Logger, db Pinger, readyTimeout time.Duration) http.Handler {
+// LinkStore is the part of the store the link handlers need.
+type LinkStore interface {
+	NextID(ctx context.Context) (int64, error)
+	Insert(ctx context.Context, l store.NewLink) (store.Link, error)
+	ByCode(ctx context.Context, code string) (store.Link, error)
+	IsBlocked(ctx context.Context, domains []string) (bool, error)
+}
+
+type Deps struct {
+	Logger         *slog.Logger
+	DB             Pinger
+	Links          LinkStore
+	Codes          *codegen.Generator
+	URLs           *validate.Validator
+	BaseURL        string
+	Production     bool
+	ReadyTimeout   time.Duration
+	MaxBodyBytes   int64
+	CreateAttempts int
+	// Now is swapped out in tests that need a fixed clock.
+	Now func() time.Time
+}
+
+func NewRouter(d Deps) http.Handler {
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealth)
-	mux.Handle("GET /readyz", handleReady(logger, db, readyTimeout))
-	return mux
+	mux.Handle("GET /readyz", handleReady(d.Logger, d.DB, d.ReadyTimeout))
+	mux.Handle("POST /api/v1/links", handleCreate(d))
+	// Any other /api/ path gets a JSON 404 rather than the plain text one.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "There's nothing at this address.")
+	})
+	// GET patterns match HEAD too. Exact paths above win over this one.
+	mux.Handle("GET /{code}", handleRedirect(d))
+
+	var h http.Handler = mux
+	h = limitBody(h, d.MaxBodyBytes)
+	h = securityHeaders(h, d.Production)
+	h = recoverPanics(h, d.Logger)
+	return h
 }
 
 // handleHealth only says the process is up. It never touches the database,
@@ -47,4 +90,15 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+type errorBody struct {
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
+
+// writeError is the only way errors reach API clients: a fixed code and a
+// plain message, never internal details.
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, errorBody{Error: code, Message: message})
 }

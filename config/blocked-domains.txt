@@ -1,0 +1,26 @@
+# Links to these domains (and their subdomains) can't be shortened.
+# One domain per line. International names can be written in either form.
+#
+# Other URL shorteners are here so nobody can chain two shorteners to hide
+# where a link really goes. The admin can add more domains at runtime.
+
+bit.ly
+buff.ly
+cutt.ly
+goo.gl
+is.gd
+ow.ly
+rebrand.ly
+shorturl.at
+t.co
+tiny.cc
+tinyurl.com
+v.gd
+
+# Wildcard DNS services: 127.0.0.1.nip.io resolves to 127.0.0.1, which would
+# get round the private address check. Other domains can do the same; the
+# server doesn't resolve names, so this list only stops the well-known ones.
+localtest.me
+lvh.me
+nip.io
+sslip.io

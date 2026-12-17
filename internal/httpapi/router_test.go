@@ -3,8 +3,6 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,8 +26,9 @@ func (f *fakeDB) Ping(ctx context.Context) error {
 }
 
 func newTestRouter(db Pinger) http.Handler {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewRouter(logger, db, 50*time.Millisecond)
+	d := testDeps(nil, newFakeLinks())
+	d.DB = db
+	return NewRouter(d)
 }
 
 func get(t *testing.T, h http.Handler, method, path string) *httptest.ResponseRecorder {
