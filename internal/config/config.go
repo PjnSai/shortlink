@@ -28,7 +28,11 @@ type Config struct {
 	PublicHost    string
 	CodegenKey    []byte
 	BlocklistFile string
-	Limits        Limits
+	RedisURL      string
+	// CacheEnabled is only turned off to measure the database load without
+	// the cache, as in the k6 comparison.
+	CacheEnabled bool
+	Limits       Limits
 }
 
 func Load() (Config, error) {
@@ -47,6 +51,7 @@ func load(getenv func(string) string) (Config, error) {
 		HTTPAddr:      valueOr(getenv("HTTP_ADDR"), "127.0.0.1:8530"),
 		DatabaseURL:   getenv("DATABASE_URL"),
 		BlocklistFile: valueOr(getenv("BLOCKLIST_FILE"), "config/blocked-domains.txt"),
+		RedisURL:      getenv("REDIS_URL"),
 	}
 
 	var errs []error
@@ -61,6 +66,12 @@ func load(getenv func(string) string) (Config, error) {
 		errs = append(errs, err)
 	}
 	if cfg.PublicBaseURL, cfg.PublicHost, err = parseBaseURL(getenv("PUBLIC_BASE_URL"), cfg.Env); err != nil {
+		errs = append(errs, err)
+	}
+	if err := checkRedisURL(cfg.RedisURL, cfg.Env); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.CacheEnabled, err = parseSwitch("CACHE_ENABLED", getenv("CACHE_ENABLED"), true); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
@@ -115,6 +126,33 @@ func checkDatabaseURL(name, raw, env string) error {
 		}
 	}
 	return nil
+}
+
+// checkRedisURL never puts the URL in its errors, because it contains a password.
+func checkRedisURL(raw, env string) error {
+	if raw == "" {
+		return errors.New("REDIS_URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "redis" && u.Scheme != "rediss") || u.Host == "" {
+		return errors.New("REDIS_URL must be a redis:// or rediss:// URL")
+	}
+	if env == EnvProduction && u.Scheme != "rediss" {
+		return errors.New("REDIS_URL must use rediss:// (TLS) in production")
+	}
+	return nil
+}
+
+func parseSwitch(name, raw string, fallback bool) (bool, error) {
+	switch raw {
+	case "":
+		return fallback, nil
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s must be true or false", name)
 }
 
 // parseCodegenKey never puts the key in its errors.

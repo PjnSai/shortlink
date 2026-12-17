@@ -15,6 +15,7 @@ type Limits struct {
 	HTTP     HTTPLimits     `yaml:"http"`
 	Links    LinkLimits     `yaml:"links"`
 	Database DatabaseLimits `yaml:"database"`
+	Cache    CacheLimits    `yaml:"cache"`
 }
 
 type HTTPLimits struct {
@@ -42,6 +43,16 @@ type DatabaseLimits struct {
 	MaxConns          int32         `yaml:"max_conns"`
 	MaxConnIdleTime   time.Duration `yaml:"max_conn_idle_time"`
 	ReadyCheckTimeout time.Duration `yaml:"ready_check_timeout"`
+}
+
+type CacheLimits struct {
+	L1Entries       int           `yaml:"l1_entries"`
+	L1TTL           time.Duration `yaml:"l1_ttl"`
+	NotFoundTTL     time.Duration `yaml:"not_found_ttl"`
+	RedisTTL        time.Duration `yaml:"redis_ttl"`
+	RedisTimeout    time.Duration `yaml:"redis_timeout"`
+	BreakerFailures int           `yaml:"breaker_failures"`
+	BreakerCooldown time.Duration `yaml:"breaker_cooldown"`
 }
 
 type limitsFile struct {
@@ -106,6 +117,18 @@ func (l Limits) validate() error {
 	}
 	positive("database.max_conn_idle_time", l.Database.MaxConnIdleTime)
 	positive("database.ready_check_timeout", l.Database.ReadyCheckTimeout)
+
+	if l.Cache.L1Entries < 1 {
+		errs = append(errs, errors.New("cache.l1_entries must be at least 1"))
+	}
+	positive("cache.l1_ttl", l.Cache.L1TTL)
+	positive("cache.not_found_ttl", l.Cache.NotFoundTTL)
+	positive("cache.redis_ttl", l.Cache.RedisTTL)
+	positive("cache.redis_timeout", l.Cache.RedisTimeout)
+	if l.Cache.BreakerFailures < 1 {
+		errs = append(errs, errors.New("cache.breaker_failures must be at least 1"))
+	}
+	positive("cache.breaker_cooldown", l.Cache.BreakerCooldown)
 
 	return errors.Join(errs...)
 }

@@ -35,7 +35,25 @@ defaults:
     # How long /readyz waits for the database before reporting it unavailable.
     ready_check_timeout: 2s
 
+  cache:
+    # Links kept in this server's memory. A changed link is cleared at once,
+    # so the TTL only matters if a clear is ever missed.
+    l1_entries: 10000
+    l1_ttl: 5m
+    # Unknown codes are remembered in memory (not in Redis), so asking for
+    # the same missing code again doesn't reach the database.
+    not_found_ttl: 60s
+    redis_ttl: 24h
+    # Each Redis call gives up after this long and the database answers instead.
+    redis_timeout: 50ms
+    # After this many Redis failures in a row, skip Redis for the cooldown.
+    breaker_failures: 5
+    breaker_cooldown: 30s
+
 production:
+  cache:
+    # Render's free instance has 512 MB of memory.
+    l1_entries: 2000
   database:
     # Keep the pool small on the free tier.
     max_conns: 5
