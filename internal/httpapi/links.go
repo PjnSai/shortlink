@@ -171,7 +171,7 @@ func handleRedirect(d Deps) http.HandlerFunc {
 			return
 		}
 
-		link, err := d.Links.ByCode(r.Context(), code)
+		link, err := d.Lookup.ByCode(r.Context(), code)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			writePage(d, w, http.StatusNotFound, web.NotFound)

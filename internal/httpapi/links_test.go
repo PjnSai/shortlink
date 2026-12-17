@@ -597,3 +597,47 @@ func TestNoRouteChangesATarget(t *testing.T) {
 		t.Errorf("%d links created", links.inserts)
 	}
 }
+
+type stubLookup struct {
+	calls int
+	link  store.Link
+}
+
+func (s *stubLookup) ByCode(context.Context, string) (store.Link, error) {
+	s.calls++
+	return s.link, nil
+}
+
+func TestRedirectReadsThroughTheCache(t *testing.T) {
+	links := newFakeLinks()
+	d := testDeps(nil, links)
+	lookup := &stubLookup{link: store.Link{ID: 1, Code: "abc1234", TargetURL: "https://example.com/cached", Status: store.StatusActive}}
+	d.Lookup = lookup
+
+	rec := get(t, NewRouter(d), http.MethodGet, "/abc1234")
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://example.com/cached" {
+		t.Fatalf("status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if lookup.calls != 1 || links.lookups != 0 {
+		t.Errorf("cache calls = %d, store lookups = %d; want 1 and 0", lookup.calls, links.lookups)
+	}
+}
+
+func TestMetricsOnlyOutsideProduction(t *testing.T) {
+	page := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("shortlink_db_link_lookups_total 3"))
+	})
+	d := testDeps(nil, newFakeLinks())
+	d.Metrics = page
+
+	rec := get(t, NewRouter(d), http.MethodGet, "/metrics")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "lookups_total") {
+		t.Fatalf("local: status %d, body %q", rec.Code, rec.Body.String())
+	}
+
+	d.Production = true
+	rec = get(t, NewRouter(d), http.MethodGet, "/metrics")
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "lookups_total") {
+		t.Errorf("production: status %d, body %q; want a plain 404", rec.Code, rec.Body.String())
+	}
+}
