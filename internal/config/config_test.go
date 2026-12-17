@@ -299,14 +299,14 @@ func TestPublicBaseURL(t *testing.T) {
 }
 
 func TestCodegenKeyRules(t *testing.T) {
-	const secretish = "a1b2c3d4e5f6"
+	const oddHex = "a1b2c3d4e5f6"
 	tests := []struct {
 		name, key, wantErr string
 	}{
 		{"missing", "", "CODEGEN_KEY is required"},
 		{"not hex", strings.Repeat("zz", 32), "must be hex"},
 		{"too short", strings.Repeat("ab", 31), "at least 64 hex characters"},
-		{"odd length", secretish + "f", "must be hex"},
+		{"odd length", oddHex + "f", "must be hex"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
