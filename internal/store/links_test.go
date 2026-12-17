@@ -185,6 +185,40 @@ func TestLinks(t *testing.T) {
 		wantCheckViolation(t, err)
 	})
 
+	t.Run("set status", func(t *testing.T) {
+		id, _ := s.NextID(ctx)
+		if _, err := s.Insert(ctx, testLink(id, "sts1234")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStatus(ctx, "sts1234", StatusDisabled); err != nil {
+			t.Fatalf("disable: %v", err)
+		}
+		if got, _ := s.ByCode(ctx, "sts1234"); got.Status != StatusDisabled {
+			t.Errorf("status after disable = %q", got.Status)
+		}
+		if err := s.SetStatus(ctx, "sts1234", StatusActive); err != nil {
+			t.Fatalf("enable: %v", err)
+		}
+		if got, _ := s.ByCode(ctx, "sts1234"); got.Status != StatusActive {
+			t.Errorf("status after enable = %q", got.Status)
+		}
+		if err := s.SetStatus(ctx, "nope123", StatusDisabled); !errors.Is(err, ErrNotFound) {
+			t.Errorf("unknown code: error = %v, want ErrNotFound", err)
+		}
+		wantCheckViolation(t, s.SetStatus(ctx, "sts1234", "deleted"))
+	})
+
+	t.Run("lookups are counted", func(t *testing.T) {
+		n := 0
+		s.OnLookup = func() { n++ }
+		t.Cleanup(func() { s.OnLookup = nil })
+		_, _ = s.ByCode(ctx, "abc1234")
+		_, _ = s.ByCode(ctx, "zzzzzzz")
+		if n != 2 {
+			t.Errorf("OnLookup called %d times, want 2", n)
+		}
+	})
+
 	t.Run("blocked domains", func(t *testing.T) {
 		if _, err := s.pool.Exec(ctx, "INSERT INTO blocked_domains (domain, reason) VALUES ('evil.example', 'test')"); err != nil {
 			t.Fatal(err)
