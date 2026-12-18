@@ -26,6 +26,11 @@ type LinkStore interface {
 	IsBlocked(ctx context.Context, domains []string) (bool, error)
 }
 
+// ClickRecorder counts a redirect without blocking it.
+type ClickRecorder interface {
+	Record(r *http.Request, linkID int64)
+}
+
 // LinkLookup finds a link for a redirect. In production it's the cache;
 // without one, the store itself.
 type LinkLookup interface {
@@ -38,6 +43,8 @@ type Deps struct {
 	Links  LinkStore
 	// Lookup is used by redirects. Left nil, redirects read Links directly.
 	Lookup LinkLookup
+	// Clicks counts redirects. Left nil, nothing is counted.
+	Clicks ClickRecorder
 	// Metrics serves /metrics. It's never routed in production until the
 	// endpoint has its own access control.
 	Metrics        http.Handler

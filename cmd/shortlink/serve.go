@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/PjnSai/shortlink/internal/cache"
+	"github.com/PjnSai/shortlink/internal/clicks"
 	"github.com/PjnSai/shortlink/internal/codegen"
 	"github.com/PjnSai/shortlink/internal/config"
 	"github.com/PjnSai/shortlink/internal/httpapi"
@@ -30,6 +31,10 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 	urls, err := validate.New(cfg.Limits.Links.MaxURLLength, cfg.PublicHost, blocked)
+	if err != nil {
+		return err
+	}
+	bots, err := clicks.LoadPreviewBots(cfg.PreviewBotsFile)
 	if err != nil {
 		return err
 	}
@@ -61,6 +66,23 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		logger.Warn("cache is off, every redirect reads the database")
 	}
 
+	counter, err := clicks.New(store.NewClicks(pool), cfg.Limits.Clicks, bots, logger, m)
+	if err != nil {
+		return err
+	}
+	// Its own context, so it keeps counting while the server drains, and a
+	// deferred stop that runs before the pool is closed above.
+	clicksCtx, stopClicks := context.WithCancel(context.Background())
+	clicksDone := make(chan struct{})
+	go func() {
+		counter.Run(clicksCtx)
+		close(clicksDone)
+	}()
+	defer func() {
+		stopClicks()
+		<-clicksDone
+	}()
+
 	limits := cfg.Limits.Server
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
@@ -69,6 +91,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			DB:             pool,
 			Links:          links,
 			Lookup:         lookup,
+			Clicks:         counter,
 			Metrics:        metricsPage,
 			Codes:          codes,
 			URLs:           urls,

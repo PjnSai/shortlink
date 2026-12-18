@@ -78,6 +78,11 @@ func handleCreate(d Deps) http.HandlerFunc {
 			return
 		}
 
+		// The cache may have just answered "not found" for this code.
+		if f, ok := d.Lookup.(missingForgetter); ok {
+			f.ForgetMissing(link.Code)
+		}
+
 		writeJSON(w, http.StatusCreated, createResponse{
 			Code:      link.Code,
 			ShortURL:  d.BaseURL + "/" + link.Code,
@@ -85,6 +90,12 @@ func handleCreate(d Deps) http.HandlerFunc {
 			ExpiresAt: link.ExpiresAt,
 		})
 	}
+}
+
+// missingForgetter is implemented by the cache, which remembers unknown
+// codes for a short while.
+type missingForgetter interface {
+	ForgetMissing(code string)
 }
 
 var errNoFreeCode = errors.New("no usable code within the attempt limit")
@@ -187,6 +198,11 @@ func handleRedirect(d Deps) http.HandlerFunc {
 			// click reaches the server and disabling a link works at once.
 			w.Header().Set("Cache-Control", "private, no-store")
 			http.Redirect(w, r, link.TargetURL, http.StatusFound)
+			// HEAD is used by link checkers and previews that only want
+			// headers, so it isn't a visit.
+			if d.Clicks != nil && r.Method == http.MethodGet {
+				d.Clicks.Record(r, link.ID)
+			}
 		}
 	}
 }
