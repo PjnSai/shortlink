@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/PjnSai/shortlink/internal/config"
 	"github.com/PjnSai/shortlink/internal/metrics"
@@ -39,6 +40,10 @@ type Cache struct {
 	breaker *breaker
 	logger  *slog.Logger
 	metrics *metrics.Metrics
+	// flight makes requests that miss the same code at the same moment
+	// share one Redis and database read, so a link shared widely doesn't
+	// send every first visitor to Postgres at once.
+	flight singleflight.Group
 }
 
 // New makes a cache. rdb may be nil, which leaves only the in-memory layer.
@@ -79,6 +84,31 @@ func (c *Cache) ByCode(ctx context.Context, code string) (store.Link, error) {
 		c.count(metrics.FromNotFound)
 		return store.Link{}, store.ErrNotFound
 	}
+
+	// The shared read ignores this caller hanging up, so one visitor
+	// closing the tab can't fail everyone else waiting on the same code.
+	ran := false
+	ch := c.flight.DoChan(code, func() (any, error) {
+		ran = true
+		return c.load(context.WithoutCancel(ctx), code)
+	})
+	select {
+	case res := <-ch:
+		if !ran {
+			c.count(metrics.FromShared)
+		}
+		if res.Err != nil {
+			return store.Link{}, res.Err
+		}
+		return res.Val.(store.Link), nil
+	case <-ctx.Done():
+		return store.Link{}, ctx.Err()
+	}
+}
+
+// load reads Redis, then the database, and fills the caches. It's only
+// ever run once at a time per code.
+func (c *Cache) load(ctx context.Context, code string) (store.Link, error) {
 	if l, ok := c.fromRedis(ctx, code); ok {
 		c.count(metrics.FromRedis)
 		c.found.Add(code, l)
@@ -97,6 +127,13 @@ func (c *Cache) ByCode(ctx context.Context, code string) (store.Link, error) {
 	c.toRedis(ctx, l)
 	c.found.Add(code, l)
 	return l, nil
+}
+
+// ForgetMissing drops a code from the not-found list. Create calls it, so a
+// link made within a minute of someone asking for its code works at once.
+// Not-found answers only live in this server's memory, never in Redis.
+func (c *Cache) ForgetMissing(code string) {
+	c.missing.Remove(code)
 }
 
 // SetStatus changes a link in the database, then clears it from the cache.

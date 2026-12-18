@@ -136,6 +136,106 @@ func TestUnknownCodesAreRememberedBriefly(t *testing.T) {
 	}
 }
 
+func TestNewLinkIsNotStuckAsMissing(t *testing.T) {
+	src := newFakeSource()
+	c := New(src, nil, testLimits(), discardLogger(), nil)
+
+	if _, err := c.ByCode(context.Background(), "new1234"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("error = %v, want ErrNotFound", err)
+	}
+	src.mu.Lock()
+	src.links["new1234"] = store.Link{ID: 9, Code: "new1234", TargetURL: "https://example.com/new", Status: store.StatusActive}
+	src.mu.Unlock()
+
+	c.ForgetMissing("new1234")
+	if l := mustGet(t, c, "new1234"); l.ID != 9 {
+		t.Errorf("got %+v, want the new link", l)
+	}
+}
+
+// slowSource holds every lookup until release is closed, so many requests
+// can be made to miss the same code at once. Like the database, it gives
+// up when its context is cancelled.
+type slowSource struct {
+	*fakeSource
+	release chan struct{}
+}
+
+func (s *slowSource) ByCode(ctx context.Context, code string) (store.Link, error) {
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return store.Link{}, ctx.Err()
+	}
+	return s.fakeSource.ByCode(ctx, code)
+}
+
+func TestParallelMissesShareOneRead(t *testing.T) {
+	src := &slowSource{fakeSource: newFakeSource("abc1234"), release: make(chan struct{})}
+	m := metrics.New()
+	c := New(src, nil, testLimits(), discardLogger(), m)
+
+	const n = 50
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			l, err := c.ByCode(context.Background(), "abc1234")
+			if err == nil && l.ID != 1 {
+				err = errors.New("wrong link returned")
+			}
+			errs <- err
+		}()
+	}
+	// Give every request time to reach the cache while the read is held.
+	time.Sleep(50 * time.Millisecond)
+	close(src.release)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if src.count() != 1 {
+		t.Errorf("source lookups = %d, want 1 for %d parallel misses", src.count(), n)
+	}
+	shared := testutil.ToFloat64(m.CacheLookups.WithLabelValues(metrics.FromShared))
+	l1 := testutil.ToFloat64(m.CacheLookups.WithLabelValues(metrics.FromL1))
+	if db := testutil.ToFloat64(m.CacheLookups.WithLabelValues(metrics.FromDatabase)); db != 1 || shared+l1 != n-1 {
+		t.Errorf("database %v, shared %v, l1 %v; want 1 and %d between shared and l1", db, shared, l1, n-1)
+	}
+}
+
+func TestOneVisitorLeavingDoesNotFailTheOthers(t *testing.T) {
+	src := &slowSource{fakeSource: newFakeSource("abc1234"), release: make(chan struct{})}
+	c := New(src, nil, testLimits(), discardLogger(), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.ByCode(ctx, "abc1234")
+		first <- err
+	}()
+	time.Sleep(20 * time.Millisecond) // the first request is now doing the read
+	second := make(chan error, 1)
+	go func() {
+		_, err := c.ByCode(context.Background(), "abc1234")
+		second <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Errorf("first request error = %v, want context.Canceled", err)
+	}
+	close(src.release)
+	if err := <-second; err != nil {
+		t.Errorf("second request failed after the first left: %v", err)
+	}
+	if src.count() != 1 {
+		t.Errorf("source lookups = %d, want 1", src.count())
+	}
+}
+
 func TestSourceErrorsAreNotCached(t *testing.T) {
 	src := newFakeSource("abc1234")
 	src.lookupErr = errors.New("database down")
