@@ -34,6 +34,15 @@ defaults:
     redis_timeout: 50ms
     breaker_failures: 5
     breaker_cooldown: 30s
+  clicks:
+    buffer: 100
+    flush_interval: 2s
+    flush_timeout: 5s
+    retry_max_wait: 1m
+    max_pending: 1000
+    dedupe_window: 30s
+    dedupe_entries: 100
+    referrers_per_day: 50
 production:
   server:
     write_timeout: 20s
@@ -153,6 +162,13 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"empty memory cache", strings.Replace(validLimits, "l1_entries: 100", "l1_entries: 0", 1), "cache.l1_entries"},
 		{"no redis timeout", strings.Replace(validLimits, "redis_timeout: 50ms", "redis_timeout: 0s", 1), "cache.redis_timeout"},
 		{"breaker that never opens", strings.Replace(validLimits, "breaker_failures: 5", "breaker_failures: 0", 1), "cache.breaker_failures"},
+		{"no click buffer", strings.Replace(validLimits, "buffer: 100", "buffer: 0", 1), "clicks.buffer"},
+		{"no flush interval", strings.Replace(validLimits, "flush_interval: 2s", "flush_interval: 0s", 1), "clicks.flush_interval"},
+		{"retry wait shorter than a flush", strings.Replace(validLimits, "retry_max_wait: 1m", "retry_max_wait: 1s", 1), "clicks.retry_max_wait"},
+		{"no pending room", strings.Replace(validLimits, "max_pending: 1000", "max_pending: 0", 1), "clicks.max_pending"},
+		{"no repeat window", strings.Replace(validLimits, "dedupe_window: 30s", "dedupe_window: 0s", 1), "clicks.dedupe_window"},
+		{"no referrers", strings.Replace(validLimits, "referrers_per_day: 50", "referrers_per_day: 0", 1), "clicks.referrers_per_day"},
+		{"missing clicks section", validLimits[:strings.Index(validLimits, "  clicks:")] + validLimits[strings.Index(validLimits, "production:"):], "clicks.buffer"},
 		{"missing cache section", validLimits[:strings.Index(validLimits, "  cache:")] + validLimits[strings.Index(validLimits, "production:"):], "cache.l1_entries"},
 	}
 	for _, tt := range tests {
@@ -430,5 +446,48 @@ func TestProductionShrinksMemoryCache(t *testing.T) {
 	}
 	if prod.Cache.RedisTimeout != local.Cache.RedisTimeout {
 		t.Errorf("production changed redis_timeout without saying so")
+	}
+}
+
+func TestShippedClickLimits(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config", "limits.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := parseLimits(data, EnvLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prod, err := parseLimits(data, EnvProduction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.Clicks.FlushInterval != 2*time.Second || local.Clicks.DedupeWindow != 30*time.Second {
+		t.Errorf("flush %v, repeat window %v; the spec says 2s and 30s", local.Clicks.FlushInterval, local.Clicks.DedupeWindow)
+	}
+	if prod.Clicks.DedupeEntries >= local.Clicks.DedupeEntries {
+		t.Errorf("production dedupe_entries = %d, want fewer than local %d", prod.Clicks.DedupeEntries, local.Clicks.DedupeEntries)
+	}
+	if prod.Clicks.MaxPending != local.Clicks.MaxPending {
+		t.Errorf("production changed max_pending without saying so")
+	}
+}
+
+func TestPreviewBotsFileSetting(t *testing.T) {
+	base := map[string]string{
+		"DATABASE_URL": "postgres://app:pw@127.0.0.1:5532/shortlink?sslmode=disable",
+		"LIMITS_FILE":  writeLimits(t, validLimits),
+	}
+	cfg, err := load(fakeEnv(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PreviewBotsFile != "config/preview-bots.txt" {
+		t.Errorf("default PreviewBotsFile = %q", cfg.PreviewBotsFile)
+	}
+	base["PREVIEW_BOTS_FILE"] = "/etc/shortlink/bots.txt"
+	cfg, err = load(fakeEnv(base))
+	if err != nil || cfg.PreviewBotsFile != "/etc/shortlink/bots.txt" {
+		t.Errorf("PreviewBotsFile = %q, err %v", cfg.PreviewBotsFile, err)
 	}
 }

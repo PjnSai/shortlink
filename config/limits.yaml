@@ -50,10 +50,30 @@ defaults:
     breaker_failures: 5
     breaker_cooldown: 30s
 
+  clicks:
+    # Redirects waiting to be counted. When full, new ones are dropped and
+    # counted in a metric, so a redirect never waits.
+    buffer: 10000
+    # How often totals are written, and how long one write may take.
+    flush_interval: 2s
+    flush_timeout: 5s
+    # After a failed write, wait twice as long each time, up to this.
+    retry_max_wait: 1m
+    # Totals kept in memory while the database is down. Past this, clicks
+    # for links and days not already held are dropped.
+    max_pending: 50000
+    # The same visitor on the same link is counted once in this window.
+    dedupe_window: 30s
+    dedupe_entries: 100000
+    # Referring sites kept per link per day; the rest are counted as "other".
+    referrers_per_day: 50
+
 production:
   cache:
     # Render's free instance has 512 MB of memory.
     l1_entries: 2000
+  clicks:
+    dedupe_entries: 20000
   database:
     # Keep the pool small on the free tier.
     max_conns: 5

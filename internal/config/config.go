@@ -28,7 +28,9 @@ type Config struct {
 	PublicHost    string
 	CodegenKey    []byte
 	BlocklistFile string
-	RedisURL      string
+	// PreviewBotsFile lists User-Agent parts of link-preview fetchers.
+	PreviewBotsFile string
+	RedisURL        string
 	// CacheEnabled is only turned off to measure the database load without
 	// the cache, as in the k6 comparison.
 	CacheEnabled bool
@@ -47,11 +49,12 @@ func MigrateDatabaseURL() (string, error) {
 
 func load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Env:           valueOr(getenv("SHORTLINK_ENV"), EnvLocal),
-		HTTPAddr:      valueOr(getenv("HTTP_ADDR"), "127.0.0.1:8530"),
-		DatabaseURL:   getenv("DATABASE_URL"),
-		BlocklistFile: valueOr(getenv("BLOCKLIST_FILE"), "config/blocked-domains.txt"),
-		RedisURL:      getenv("REDIS_URL"),
+		Env:             valueOr(getenv("SHORTLINK_ENV"), EnvLocal),
+		HTTPAddr:        valueOr(getenv("HTTP_ADDR"), "127.0.0.1:8530"),
+		DatabaseURL:     getenv("DATABASE_URL"),
+		BlocklistFile:   valueOr(getenv("BLOCKLIST_FILE"), "config/blocked-domains.txt"),
+		PreviewBotsFile: valueOr(getenv("PREVIEW_BOTS_FILE"), "config/preview-bots.txt"),
+		RedisURL:        getenv("REDIS_URL"),
 	}
 
 	var errs []error
