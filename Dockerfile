@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/shortlink ./cmd/sh
 FROM gcr.io/distroless/static-debian13:nonroot
 WORKDIR /app
 COPY --from=build /out/shortlink /app/shortlink
-COPY config/limits.yaml config/blocked-domains.txt /app/config/
+COPY config/limits.yaml config/blocked-domains.txt config/preview-bots.txt /app/config/
 ENV HTTP_ADDR=0.0.0.0:8530
 EXPOSE 8530
 USER nonroot:nonroot

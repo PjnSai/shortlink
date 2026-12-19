@@ -26,10 +26,28 @@ type LinkStore interface {
 	IsBlocked(ctx context.Context, domains []string) (bool, error)
 }
 
+// ClickRecorder counts a redirect without blocking it.
+type ClickRecorder interface {
+	Record(r *http.Request, linkID int64)
+}
+
+// LinkLookup finds a link for a redirect. In production it's the cache;
+// without one, the store itself.
+type LinkLookup interface {
+	ByCode(ctx context.Context, code string) (store.Link, error)
+}
+
 type Deps struct {
-	Logger         *slog.Logger
-	DB             Pinger
-	Links          LinkStore
+	Logger *slog.Logger
+	DB     Pinger
+	Links  LinkStore
+	// Lookup is used by redirects. Left nil, redirects read Links directly.
+	Lookup LinkLookup
+	// Clicks counts redirects. Left nil, nothing is counted.
+	Clicks ClickRecorder
+	// Metrics serves /metrics. It's never routed in production until the
+	// endpoint has its own access control.
+	Metrics        http.Handler
 	Codes          *codegen.Generator
 	URLs           *validate.Validator
 	BaseURL        string
@@ -45,11 +63,17 @@ func NewRouter(d Deps) http.Handler {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
+	if d.Lookup == nil {
+		d.Lookup = d.Links
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealth)
 	mux.Handle("GET /readyz", handleReady(d.Logger, d.DB, d.ReadyTimeout))
 	mux.Handle("POST /api/v1/links", handleCreate(d))
+	if d.Metrics != nil && !d.Production {
+		mux.Handle("GET /metrics", d.Metrics)
+	}
 	// Any other /api/ path gets a JSON 404 rather than the plain text one.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "There's nothing at this address.")

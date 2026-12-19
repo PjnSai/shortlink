@@ -1,0 +1,22 @@
+# Link-preview fetchers that say who they are. A request whose User-Agent
+# contains one of these (ignoring case) is counted as a preview, not a click.
+# Bots that pretend to be browsers can't be told apart cheaply; that's an
+# accepted limit.
+WhatsApp
+Slackbot
+Slack-ImgProxy
+Discordbot
+Twitterbot
+LinkedInBot
+facebookexternalhit
+Facebot
+TelegramBot
+SkypeUriPreview
+MicrosoftPreview
+redditbot
+Mastodon
+Cardyb
+Pinterestbot
+Iframely
+Embedly
+vkShare

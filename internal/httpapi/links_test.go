@@ -597,3 +597,120 @@ func TestNoRouteChangesATarget(t *testing.T) {
 		t.Errorf("%d links created", links.inserts)
 	}
 }
+
+type stubLookup struct {
+	calls     int
+	link      store.Link
+	forgotten []string
+}
+
+func (s *stubLookup) ByCode(context.Context, string) (store.Link, error) {
+	s.calls++
+	return s.link, nil
+}
+
+func (s *stubLookup) ForgetMissing(code string) {
+	s.forgotten = append(s.forgotten, code)
+}
+
+func TestCreateClearsTheNotFoundCache(t *testing.T) {
+	d := testDeps(nil, newFakeLinks())
+	lookup := &stubLookup{}
+	d.Lookup = lookup
+
+	rec := post(t, NewRouter(d), "application/json", createJSON("https://example.com/new"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var got createResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(lookup.forgotten) != 1 || lookup.forgotten[0] != got.Code {
+		t.Errorf("forgotten = %v, want [%s]", lookup.forgotten, got.Code)
+	}
+}
+
+func TestRedirectReadsThroughTheCache(t *testing.T) {
+	links := newFakeLinks()
+	d := testDeps(nil, links)
+	lookup := &stubLookup{link: store.Link{ID: 1, Code: "abc1234", TargetURL: "https://example.com/cached", Status: store.StatusActive}}
+	d.Lookup = lookup
+
+	rec := get(t, NewRouter(d), http.MethodGet, "/abc1234")
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://example.com/cached" {
+		t.Fatalf("status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if lookup.calls != 1 || links.lookups != 0 {
+		t.Errorf("cache calls = %d, store lookups = %d; want 1 and 0", lookup.calls, links.lookups)
+	}
+}
+
+func TestMetricsOnlyOutsideProduction(t *testing.T) {
+	page := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("shortlink_db_link_lookups_total 3"))
+	})
+	d := testDeps(nil, newFakeLinks())
+	d.Metrics = page
+
+	rec := get(t, NewRouter(d), http.MethodGet, "/metrics")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "lookups_total") {
+		t.Fatalf("local: status %d, body %q", rec.Code, rec.Body.String())
+	}
+
+	d.Production = true
+	rec = get(t, NewRouter(d), http.MethodGet, "/metrics")
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "lookups_total") {
+		t.Errorf("production: status %d, body %q; want a plain 404", rec.Code, rec.Body.String())
+	}
+}
+
+type fakeRecorder struct {
+	linkIDs []int64
+}
+
+func (f *fakeRecorder) Record(_ *http.Request, linkID int64) {
+	f.linkIDs = append(f.linkIDs, linkID)
+}
+
+func TestOnlyRedirectsThatGoSomewhereAreCounted(t *testing.T) {
+	links := newFakeLinks()
+	links.links["abc1234"] = store.Link{ID: 41, Code: "abc1234", TargetURL: "https://example.com/", Status: store.StatusActive}
+	links.links["off1234"] = store.Link{ID: 42, Code: "off1234", TargetURL: "https://example.com/", Status: store.StatusDisabled}
+	past := fixedNow.Add(-time.Hour)
+	links.links["old1234"] = store.Link{ID: 43, Code: "old1234", TargetURL: "https://example.com/", Status: store.StatusActive, ExpiresAt: &past}
+
+	d := testDeps(nil, links)
+	rec := &fakeRecorder{}
+	d.Clicks = rec
+	h := NewRouter(d)
+
+	tests := []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodGet, "/abc1234", http.StatusFound},
+		{http.MethodHead, "/abc1234", http.StatusFound},
+		{http.MethodGet, "/off1234", http.StatusGone},
+		{http.MethodGet, "/old1234", http.StatusGone},
+		{http.MethodGet, "/nope123", http.StatusNotFound},
+		{http.MethodGet, "/bad", http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		if got := get(t, h, tt.method, tt.path); got.Code != tt.status {
+			t.Errorf("%s %s = %d, want %d", tt.method, tt.path, got.Code, tt.status)
+		}
+	}
+	if len(rec.linkIDs) != 1 || rec.linkIDs[0] != 41 {
+		t.Errorf("recorded %v, want only [41] from the GET of the active link", rec.linkIDs)
+	}
+}
+
+func TestRedirectWorksWithoutAClickCounter(t *testing.T) {
+	links := newFakeLinks()
+	links.add("abc1234", "https://example.com/", store.StatusActive, nil)
+	rec := get(t, NewRouter(testDeps(nil, links)), http.MethodGet, "/abc1234")
+	if rec.Code != http.StatusFound {
+		t.Errorf("status = %d, want 302", rec.Code)
+	}
+}

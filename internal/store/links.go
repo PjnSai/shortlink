@@ -42,6 +42,9 @@ type NewLink struct {
 
 type Links struct {
 	pool *pgxpool.Pool
+	// OnLookup, if set, is called for every ByCode query. It feeds the
+	// metric that shows how many redirects reached the database.
+	OnLookup func()
 }
 
 func NewLinks(pool *pgxpool.Pool) *Links {
@@ -88,6 +91,9 @@ func (s *Links) ByCode(ctx context.Context, code string) (Link, error) {
 		SELECT id, code, target_url, target_host, status, created_at, expires_at
 		FROM links WHERE code = $1`
 
+	if s.OnLookup != nil {
+		s.OnLookup()
+	}
 	var l Link
 	err := s.pool.QueryRow(ctx, q, code).
 		Scan(&l.ID, &l.Code, &l.TargetURL, &l.TargetHost, &l.Status, &l.CreatedAt, &l.ExpiresAt)
@@ -98,6 +104,19 @@ func (s *Links) ByCode(ctx context.Context, code string) (Link, error) {
 		return Link{}, fmt.Errorf("find link: %w", err)
 	}
 	return l, nil
+}
+
+// SetStatus changes whether a link redirects. Anything that caches links has
+// to clear its copy afterwards; cache.Cache.SetStatus does both.
+func (s *Links) SetStatus(ctx context.Context, code, status string) error {
+	tag, err := s.pool.Exec(ctx, "UPDATE links SET status = $2 WHERE code = $1", code, status)
+	if err != nil {
+		return fmt.Errorf("set link status: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // IsBlocked reports whether any of the given domains is in the admin's
