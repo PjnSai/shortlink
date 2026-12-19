@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PjnSai/shortlink/internal/limits"
 )
 
 const validLimits = `
@@ -22,6 +24,9 @@ defaults:
   links:
     max_url_length: 2048
     create_attempts: 5
+    daily_cap: 10000
+    stored_cap: 100000
+    expire_after: 0s
   database:
     max_conns: 10
     max_conn_idle_time: 1m
@@ -43,17 +48,45 @@ defaults:
     dedupe_window: 30s
     dedupe_entries: 100
     referrers_per_day: 50
+    new_referrers_per_day: 50000
+  rate_limits:
+    create:
+      burst: 10
+      every: 1m
+    redirect:
+      burst: 120
+      every: 100ms
+    idle_after: 10m
+    max_clients: 1000
+  cleanup:
+    interval: 1h
+    timeout: 1m
+    batch_size: 1000
+    expired_grace: 168h
+    creator_hash_retention: 720h
+    counter_retention: 720h
 production:
   server:
     write_timeout: 20s
   database:
     max_conns: 5
+  links:
+    daily_cap: 200
+    expire_after: 720h
+  rate_limits:
+    create:
+      burst: 3
+      every: 6m
 `
 
 // 64 hex characters, the shortest key accepted.
-const testCodegenKey = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+const (
+	testCodegenKey = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	testIPHashKey  = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+)
 
-// fakeEnv adds a valid CODEGEN_KEY and REDIS_URL unless the test sets them.
+// fakeEnv adds a valid CODEGEN_KEY, IP_HASH_KEY and REDIS_URL, and
+// TRUST_PROXY_HOPS=1, unless the test sets them.
 func fakeEnv(vars map[string]string) func(string) string {
 	return func(key string) string {
 		if v, ok := vars[key]; ok {
@@ -62,6 +95,10 @@ func fakeEnv(vars map[string]string) func(string) string {
 		switch key {
 		case "CODEGEN_KEY":
 			return testCodegenKey
+		case "IP_HASH_KEY":
+			return testIPHashKey
+		case "TRUST_PROXY_HOPS":
+			return "1"
 		case "REDIS_URL":
 			return "rediss://default:pw@127.0.0.1:6530/0"
 		}
@@ -169,6 +206,19 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"no repeat window", strings.Replace(validLimits, "dedupe_window: 30s", "dedupe_window: 0s", 1), "clicks.dedupe_window"},
 		{"no referrers", strings.Replace(validLimits, "referrers_per_day: 50", "referrers_per_day: 0", 1), "clicks.referrers_per_day"},
 		{"missing clicks section", validLimits[:strings.Index(validLimits, "  clicks:")] + validLimits[strings.Index(validLimits, "production:"):], "clicks.buffer"},
+		{"no daily cap", strings.Replace(validLimits, "daily_cap: 10000", "daily_cap: 0", 1), "links.daily_cap"},
+		{"no stored cap", strings.Replace(validLimits, "stored_cap: 100000", "stored_cap: 0", 1), "links.stored_cap"},
+		{"negative expiry", strings.Replace(validLimits, "expire_after: 0s", "expire_after: -1h", 1), "links.expire_after"},
+		{"no new referrers", strings.Replace(validLimits, "new_referrers_per_day: 50000", "new_referrers_per_day: 0", 1), "clicks.new_referrers_per_day"},
+		{"no create burst", strings.Replace(validLimits, "burst: 10\n", "burst: 0\n", 1), "rate_limits.create.burst"},
+		{"no redirect interval", strings.Replace(validLimits, "every: 100ms", "every: 0s", 1), "rate_limits.redirect.every"},
+		{"no idle time", strings.Replace(validLimits, "idle_after: 10m", "idle_after: 0s", 1), "rate_limits.idle_after"},
+		{"no visitors tracked", strings.Replace(validLimits, "max_clients: 1000", "max_clients: 0", 1), "rate_limits.max_clients"},
+		{"no cleanup interval", strings.Replace(validLimits, "interval: 1h", "interval: 0s", 1), "cleanup.interval"},
+		{"no cleanup batch", strings.Replace(validLimits, "batch_size: 1000", "batch_size: 0", 1), "cleanup.batch_size"},
+		{"no hash retention", strings.Replace(validLimits, "creator_hash_retention: 720h", "creator_hash_retention: 0s", 1), "cleanup.creator_hash_retention"},
+		{"missing rate limits", validLimits[:strings.Index(validLimits, "  rate_limits:")] + validLimits[strings.Index(validLimits, "  cleanup:"):], "rate_limits.create.burst"},
+		{"missing cleanup", validLimits[:strings.Index(validLimits, "  cleanup:")] + validLimits[strings.Index(validLimits, "production:"):], "cleanup.interval"},
 		{"missing cache section", validLimits[:strings.Index(validLimits, "  cache:")] + validLimits[strings.Index(validLimits, "production:"):], "cache.l1_entries"},
 	}
 	for _, tt := range tests {
@@ -489,5 +539,135 @@ func TestPreviewBotsFileSetting(t *testing.T) {
 	cfg, err = load(fakeEnv(base))
 	if err != nil || cfg.PreviewBotsFile != "/etc/shortlink/bots.txt" {
 		t.Errorf("PreviewBotsFile = %q, err %v", cfg.PreviewBotsFile, err)
+	}
+}
+
+func TestNewLimitsLoadAndProductionTightensThem(t *testing.T) {
+	local, err := parseLimits([]byte(validLimits), EnvLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.Links.DailyCap != 10000 || local.Links.ExpireAfter != 0 || local.Rate.Create.Burst != 10 || local.Clicks.NewReferrersPerDay != 50000 {
+		t.Errorf("local limits = %+v %+v", local.Links, local.Rate)
+	}
+
+	prod, err := parseLimits([]byte(validLimits), EnvProduction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prod.Links.DailyCap != 200 || prod.Links.ExpireAfter != 720*time.Hour {
+		t.Errorf("production links = %+v", prod.Links)
+	}
+	if prod.Links.StoredCap != 100000 {
+		t.Errorf("StoredCap = %d, want the default kept", prod.Links.StoredCap)
+	}
+	if prod.Rate.Create != (Bucket{Burst: 3, Every: 6 * time.Minute}) {
+		t.Errorf("production create bucket = %+v", prod.Rate.Create)
+	}
+	if prod.Rate.Redirect != (Bucket{Burst: 120, Every: 100 * time.Millisecond}) {
+		t.Errorf("redirect bucket = %+v, want the default kept", prod.Rate.Redirect)
+	}
+}
+
+func TestShippedProductionLimits(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config", "limits.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := parseLimits(data, EnvProduction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// These are what the free-tier maths in the design was worked out with.
+	if l.Links.DailyCap != 200 || l.Links.StoredCap != 20000 || l.Links.ExpireAfter != 720*time.Hour {
+		t.Errorf("production link caps = %+v", l.Links)
+	}
+	if l.Clicks.NewReferrersPerDay != 5000 {
+		t.Errorf("production new_referrers_per_day = %d, want 5000", l.Clicks.NewReferrersPerDay)
+	}
+	if l.Rate.Create != (Bucket{Burst: 3, Every: 6 * time.Minute}) || l.Rate.Redirect != (Bucket{Burst: 60, Every: 500 * time.Millisecond}) {
+		t.Errorf("production buckets = %+v", l.Rate)
+	}
+}
+
+func TestIPHashKeyRules(t *testing.T) {
+	tests := []struct {
+		name, key, wantErr string
+	}{
+		{"missing", "", "IP_HASH_KEY is required"},
+		{"not hex", strings.Repeat("zz", 32), "IP_HASH_KEY must be hex"},
+		{"too short", strings.Repeat("cd", 31), "IP_HASH_KEY must be at least 64 hex characters"},
+		{"same as the codegen key", testCodegenKey, "must be different from CODEGEN_KEY"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := load(fakeEnv(map[string]string{
+				"DATABASE_URL": "postgres://u:p@host/db",
+				"LIMITS_FILE":  writeLimits(t, validLimits),
+				"IP_HASH_KEY":  tt.key,
+			}))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want one mentioning %q", err, tt.wantErr)
+			}
+			if tt.key != "" && strings.Contains(err.Error(), tt.key) {
+				t.Errorf("error leaks the key: %v", err)
+			}
+		})
+	}
+
+	cfg, err := load(fakeEnv(map[string]string{
+		"DATABASE_URL": "postgres://u:p@host/db",
+		"LIMITS_FILE":  writeLimits(t, validLimits),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.IPHashKey) != 32 || cfg.IPHashKey[0] != 0xf0 {
+		t.Errorf("IPHashKey not decoded from hex: %x", cfg.IPHashKey)
+	}
+}
+
+func TestTrustProxyHops(t *testing.T) {
+	tests := []struct {
+		name, env, raw string
+		want           int
+		wantErr        string
+	}{
+		{"local default is no proxy", EnvLocal, "", 0, ""},
+		{"local with one proxy", EnvLocal, "1", 1, ""},
+		{"production must say", EnvProduction, "", 0, "TRUST_PROXY_HOPS is required in production"},
+		{"production with one proxy", EnvProduction, "1", 1, ""},
+		{"negative", EnvLocal, "-1", 0, "whole number from 0 to 5"},
+		{"too many", EnvLocal, "6", 0, "whole number from 0 to 5"},
+		{"not a number", EnvLocal, "one", 0, "whole number from 0 to 5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vars := map[string]string{
+				"SHORTLINK_ENV":    tt.env,
+				"DATABASE_URL":     "postgres://u:p@host/db?sslmode=require",
+				"LIMITS_FILE":      writeLimits(t, validLimits),
+				"TRUST_PROXY_HOPS": tt.raw,
+			}
+			if tt.env == EnvProduction {
+				vars["PUBLIC_BASE_URL"] = "https://sho.rt"
+			}
+			cfg, err := load(fakeEnv(vars))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want one mentioning %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || cfg.TrustProxyHops != tt.want {
+				t.Errorf("got %d, %v; want %d", cfg.TrustProxyHops, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestProxyHopLimitsMatch(t *testing.T) {
+	if MaxProxyHops != limits.MaxProxyHops {
+		t.Errorf("config.MaxProxyHops = %d, limits.MaxProxyHops = %d", MaxProxyHops, limits.MaxProxyHops)
 	}
 }
