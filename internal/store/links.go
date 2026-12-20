@@ -19,6 +19,15 @@ const (
 var (
 	ErrNotFound  = errors.New("link not found")
 	ErrCodeTaken = errors.New("code already in use")
+	// ErrDailyCap and ErrStorageFull mean nothing was written.
+	ErrDailyCap    = errors.New("daily link cap reached")
+	ErrStorageFull = errors.New("stored link cap reached")
+)
+
+// Names in daily_counters.
+const (
+	CounterLinksCreated = "links_created"
+	CounterNewReferrers = "new_referrers"
 )
 
 type Link struct {
@@ -38,6 +47,16 @@ type NewLink struct {
 	TargetHost      string
 	ManageTokenHash []byte
 	ExpiresAt       *time.Time
+	// CreatorIPHash is the keyed hash from limits.CreatorHash, never an address.
+	CreatorIPHash []byte
+}
+
+// Caps are checked in the same transaction as the insert.
+type Caps struct {
+	// Day is the UTC date the link counts towards.
+	Day    time.Time
+	Daily  int64
+	Stored int64
 }
 
 type Links struct {
@@ -61,10 +80,21 @@ func (s *Links) NextID(ctx context.Context) (int64, error) {
 	return id, nil
 }
 
-func (s *Links) Insert(ctx context.Context, l NewLink) (Link, error) {
-	const q = `
-		INSERT INTO links (id, code, target_url, target_host, manage_token_hash, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+// Insert stores a link if both caps allow it. The daily counter row is
+// updated first, which locks it until the transaction ends, so parallel
+// creates take turns and can't overshoot either cap. If anything fails the
+// counter goes back to where it was.
+func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
+	if c.Daily < 1 || c.Stored < 1 {
+		return Link{}, errors.New("insert link: caps must be set")
+	}
+	const bump = `
+		INSERT INTO daily_counters (day, name, value) VALUES ($1, '` + CounterLinksCreated + `', 1)
+		ON CONFLICT (day, name) DO UPDATE SET value = daily_counters.value + 1
+		RETURNING value`
+	const insert = `
+		INSERT INTO links (id, code, target_url, target_host, manage_token_hash, expires_at, creator_ip_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING status, created_at`
 
 	out := Link{
@@ -74,9 +104,28 @@ func (s *Links) Insert(ctx context.Context, l NewLink) (Link, error) {
 		TargetHost: l.TargetHost,
 		ExpiresAt:  l.ExpiresAt,
 	}
-	err := s.pool.QueryRow(ctx, q, l.ID, l.Code, l.TargetURL, l.TargetHost, l.ManageTokenHash, l.ExpiresAt).
-		Scan(&out.Status, &out.CreatedAt)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var today int64
+		if err := tx.QueryRow(ctx, bump, c.Day).Scan(&today); err != nil {
+			return err
+		}
+		if today > c.Daily {
+			return ErrDailyCap
+		}
+		var stored int64
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM links").Scan(&stored); err != nil {
+			return err
+		}
+		if stored >= c.Stored {
+			return ErrStorageFull
+		}
+		return tx.QueryRow(ctx, insert, l.ID, l.Code, l.TargetURL, l.TargetHost, l.ManageTokenHash, l.ExpiresAt, l.CreatorIPHash).
+			Scan(&out.Status, &out.CreatedAt)
+	})
 	if err != nil {
+		if errors.Is(err, ErrDailyCap) || errors.Is(err, ErrStorageFull) {
+			return Link{}, err
+		}
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "links_code_key" {
 			return Link{}, ErrCodeTaken
