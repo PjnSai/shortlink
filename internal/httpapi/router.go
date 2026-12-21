@@ -21,7 +21,7 @@ type Pinger interface {
 // LinkStore is the part of the store the link handlers need.
 type LinkStore interface {
 	NextID(ctx context.Context) (int64, error)
-	Insert(ctx context.Context, l store.NewLink) (store.Link, error)
+	Insert(ctx context.Context, l store.NewLink, c store.Caps) (store.Link, error)
 	ByCode(ctx context.Context, code string) (store.Link, error)
 	IsBlocked(ctx context.Context, domains []string) (bool, error)
 }
@@ -29,6 +29,25 @@ type LinkStore interface {
 // ClickRecorder counts a redirect without blocking it.
 type ClickRecorder interface {
 	Record(r *http.Request, linkID int64)
+}
+
+// RateLimiter is a per-visitor token bucket. limits.Limiter implements it.
+type RateLimiter interface {
+	Allow(key string) (bool, time.Duration)
+}
+
+// Counters feeds /metrics. metrics.Metrics implements it.
+type Counters interface {
+	RateLimit(route string)
+	CreateRefused(reason string)
+}
+
+// LinkCaps are the site-wide limits on creating links.
+type LinkCaps struct {
+	Daily  int64
+	Stored int64
+	// ExpireAfter of zero means links never expire.
+	ExpireAfter time.Duration
 }
 
 // LinkLookup finds a link for a redirect. In production it's the cache;
@@ -47,7 +66,18 @@ type Deps struct {
 	Clicks ClickRecorder
 	// Metrics serves /metrics. It's never routed in production until the
 	// endpoint has its own access control.
-	Metrics        http.Handler
+	Metrics http.Handler
+	// Counters counts refused requests. Left nil, nothing is counted.
+	Counters Counters
+	// TrustProxyHops is how many proxies in front add to X-Forwarded-For.
+	TrustProxyHops int
+	// CreateLimit and RedirectLimit are required: NewRouter refuses to
+	// build a router without them rather than run unlimited.
+	CreateLimit   RateLimiter
+	RedirectLimit RateLimiter
+	// CreatorKey keys the creator IP hash. Required.
+	CreatorKey     []byte
+	Caps           LinkCaps
 	Codes          *codegen.Generator
 	URLs           *validate.Validator
 	BaseURL        string
@@ -60,6 +90,9 @@ type Deps struct {
 }
 
 func NewRouter(d Deps) http.Handler {
+	if d.CreateLimit == nil || d.RedirectLimit == nil || len(d.CreatorKey) == 0 || d.Caps.Daily < 1 || d.Caps.Stored < 1 {
+		panic("httpapi: rate limits, caps and the creator key are required")
+	}
 	if d.Now == nil {
 		d.Now = time.Now
 	}
@@ -70,7 +103,7 @@ func NewRouter(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealth)
 	mux.Handle("GET /readyz", handleReady(d.Logger, d.DB, d.ReadyTimeout))
-	mux.Handle("POST /api/v1/links", handleCreate(d))
+	mux.Handle("POST /api/v1/links", rateLimited(d, "create", d.CreateLimit, tooManyJSON, handleCreate(d)))
 	if d.Metrics != nil && !d.Production {
 		mux.Handle("GET /metrics", d.Metrics)
 	}
@@ -79,9 +112,12 @@ func NewRouter(d Deps) http.Handler {
 		writeError(w, http.StatusNotFound, "not_found", "There's nothing at this address.")
 	})
 	// GET patterns match HEAD too. Exact paths above win over this one.
-	mux.Handle("GET /{code}", handleRedirect(d))
+	// The limit comes before the code check, so scanning random codes is
+	// slowed down too.
+	mux.Handle("GET /{code}", rateLimited(d, "redirect", d.RedirectLimit, tooManyPage(d), handleRedirect(d)))
 
 	var h http.Handler = mux
+	h = withClientIP(h, d.TrustProxyHops)
 	h = limitBody(h, d.MaxBodyBytes)
 	h = securityHeaders(h, d.Production)
 	h = recoverPanics(h, d.Logger)

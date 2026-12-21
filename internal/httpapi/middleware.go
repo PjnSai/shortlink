@@ -4,6 +4,11 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/PjnSai/shortlink/internal/limits"
+	"github.com/PjnSai/shortlink/internal/web"
 )
 
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
@@ -58,4 +63,51 @@ func recoverPanics(next http.Handler, logger *slog.Logger) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// withClientIP works out the visitor's address once, through any trusted
+// proxies, and stores it for the rate limits, click counting and creator hash.
+func withClientIP(next http.Handler, hops int) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addr := limits.ClientIP(r, hops)
+		next.ServeHTTP(w, r.WithContext(limits.WithClient(r.Context(), addr)))
+	})
+}
+
+// rateLimited takes a token from the visitor's bucket before running next.
+// Requests whose address couldn't be read share one bucket, so they're
+// limited too rather than let through.
+func rateLimited(d Deps, route string, l RateLimiter, refuse http.HandlerFunc, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := "unknown"
+		if addr, ok := limits.Client(r.Context()); ok {
+			key = limits.Group(addr)
+		}
+		if ok, wait := l.Allow(key); !ok {
+			if d.Counters != nil {
+				d.Counters.RateLimit(route)
+			}
+			w.Header().Set("Retry-After", retryAfter(wait))
+			refuse(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func tooManyJSON(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Please wait a moment and try again.")
+}
+
+func tooManyPage(d Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writePage(d, w, http.StatusTooManyRequests, web.TooManyRequests)
+	}
+}
+
+// retryAfter is a whole number of seconds, rounded up and at least 1, as
+// the Retry-After header expects.
+func retryAfter(wait time.Duration) string {
+	secs := int64((wait + time.Second - 1) / time.Second)
+	return strconv.FormatInt(max(secs, 1), 10)
 }

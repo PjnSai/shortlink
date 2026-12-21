@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PjnSai/shortlink/internal/codegen"
+	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/store"
 	"github.com/PjnSai/shortlink/internal/validate"
 )
@@ -33,6 +34,10 @@ type fakeLinks struct {
 	lookups   int
 	err       error
 	panicking bool
+	// insertErr is returned by Insert, for the cap errors.
+	insertErr error
+	lastNew   store.NewLink
+	lastCaps  store.Caps
 }
 
 func newFakeLinks() *fakeLinks {
@@ -49,10 +54,14 @@ func (f *fakeLinks) NextID(context.Context) (int64, error) {
 	return f.nextID, nil
 }
 
-func (f *fakeLinks) Insert(_ context.Context, l store.NewLink) (store.Link, error) {
+func (f *fakeLinks) Insert(_ context.Context, l store.NewLink, c store.Caps) (store.Link, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.inserts++
+	f.lastNew, f.lastCaps = l, c
+	if f.insertErr != nil {
+		return store.Link{}, f.insertErr
+	}
 	if f.takenFor > 0 {
 		f.takenFor--
 		return store.Link{}, store.ErrCodeTaken
@@ -101,6 +110,8 @@ func (f *fakeLinks) add(code, target, status string, expires *time.Time) {
 
 var fixedNow = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
+var testCreatorKey = bytes.Repeat([]byte{5}, 32)
+
 func testDeps(logs io.Writer, links *fakeLinks) Deps {
 	if logs == nil {
 		logs = io.Discard
@@ -114,9 +125,14 @@ func testDeps(logs io.Writer, links *fakeLinks) Deps {
 		panic(err)
 	}
 	return Deps{
-		Logger:         slog.New(slog.NewTextHandler(logs, nil)),
-		DB:             &fakeDB{},
-		Links:          links,
+		Logger: slog.New(slog.NewTextHandler(logs, nil)),
+		DB:     &fakeDB{},
+		Links:  links,
+		// Roomy enough that tests about other things never hit them.
+		CreateLimit:    limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		RedirectLimit:  limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		CreatorKey:     testCreatorKey,
+		Caps:           LinkCaps{Daily: 1000, Stored: 1000},
 		Codes:          gen,
 		URLs:           urls,
 		BaseURL:        "https://sho.rt",

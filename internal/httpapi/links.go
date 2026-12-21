@@ -9,9 +9,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/PjnSai/shortlink/internal/codegen"
+	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/store"
 	"github.com/PjnSai/shortlink/internal/validate"
 	"github.com/PjnSai/shortlink/internal/web"
@@ -67,11 +69,43 @@ func handleCreate(d Deps) http.HandlerFunc {
 			return
 		}
 
+		client, ok := limits.Client(r.Context())
+		if !ok {
+			d.Logger.Error("creating link: no client address")
+			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
+			return
+		}
+
+		now := d.Now().UTC()
+		var expires *time.Time
+		if d.Caps.ExpireAfter > 0 {
+			// Postgres keeps microseconds, so the reply matches what's stored.
+			t := now.Add(d.Caps.ExpireAfter).Truncate(time.Microsecond)
+			expires = &t
+		}
+
 		link, err := insertWithFreshCode(r, d, store.NewLink{
 			TargetURL:       target.URL,
 			TargetHost:      target.Host,
 			ManageTokenHash: tokenHash,
-		})
+			ExpiresAt:       expires,
+			CreatorIPHash:   limits.CreatorHash(d.CreatorKey, client),
+		}, store.Caps{Day: utcDay(now), Daily: d.Caps.Daily, Stored: d.Caps.Stored})
+		switch {
+		case errors.Is(err, store.ErrDailyCap):
+			d.countRefused("daily_cap")
+			tomorrow := utcDay(now).AddDate(0, 0, 1)
+			w.Header().Set("Retry-After", retryAfter(tomorrow.Sub(now)))
+			writeError(w, http.StatusServiceUnavailable, "daily_cap_reached",
+				"The daily limit for new links has been reached. Please try again tomorrow.")
+			return
+		case errors.Is(err, store.ErrStorageFull):
+			d.countRefused("storage_full")
+			w.Header().Set("Retry-After", strconv.Itoa(storageFullRetry))
+			writeError(w, http.StatusServiceUnavailable, "storage_full",
+				"No more links can be stored right now. Please try again later.")
+			return
+		}
 		if err != nil {
 			d.Logger.Error("creating link", "err", err)
 			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
@@ -92,6 +126,22 @@ func handleCreate(d Deps) http.HandlerFunc {
 	}
 }
 
+// storageFullRetry is a guess in seconds: room comes back as the cleanup job,
+// which runs hourly, deletes expired links.
+const storageFullRetry = 3600
+
+func (d Deps) countRefused(reason string) {
+	if d.Counters != nil {
+		d.Counters.CreateRefused(reason)
+	}
+}
+
+// utcDay is midnight UTC at the start of t's day. Daily caps reset then.
+func utcDay(t time.Time) time.Time {
+	y, m, day := t.UTC().Date()
+	return time.Date(y, m, day, 0, 0, 0, 0, time.UTC)
+}
+
 // missingForgetter is implemented by the cache, which remembers unknown
 // codes for a short while.
 type missingForgetter interface {
@@ -103,7 +153,7 @@ var errNoFreeCode = errors.New("no usable code within the attempt limit")
 // insertWithFreshCode takes ids from the sequence until one gives a code
 // that isn't reserved and isn't already stored. Codes only clash if
 // CODEGEN_KEY was changed after links were made, so this rarely loops.
-func insertWithFreshCode(r *http.Request, d Deps, l store.NewLink) (store.Link, error) {
+func insertWithFreshCode(r *http.Request, d Deps, l store.NewLink, c store.Caps) (store.Link, error) {
 	for range d.CreateAttempts {
 		id, err := d.Links.NextID(r.Context())
 		if err != nil {
@@ -118,7 +168,7 @@ func insertWithFreshCode(r *http.Request, d Deps, l store.NewLink) (store.Link, 
 		}
 
 		l.ID, l.Code = id, code
-		link, err := d.Links.Insert(r.Context(), l)
+		link, err := d.Links.Insert(r.Context(), l, c)
 		if errors.Is(err, store.ErrCodeTaken) {
 			continue
 		}

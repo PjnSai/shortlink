@@ -28,6 +28,10 @@ type Metrics struct {
 	ClickEvents        *prometheus.CounterVec
 	ClicksDropped      *prometheus.CounterVec
 	ClickFlushFailures prometheus.Counter
+	RateLimited        *prometheus.CounterVec
+	CreatesRefused     *prometheus.CounterVec
+	CleanupRows        *prometheus.CounterVec
+	CleanupFailures    prometheus.Counter
 }
 
 // New uses its own registry rather than the global one, so tests can make
@@ -59,6 +63,22 @@ func New() *Metrics {
 			Name: "shortlink_click_flush_failures_total",
 			Help: "Click writes to Postgres that failed and will be retried.",
 		}),
+		RateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "shortlink_rate_limited_total",
+			Help: "Requests refused by a per-visitor rate limit, by route.",
+		}, []string{"route"}),
+		CreatesRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "shortlink_creates_refused_total",
+			Help: "Link creations refused by a site-wide cap, by cap.",
+		}, []string{"cap"}),
+		CleanupRows: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "shortlink_cleanup_rows_total",
+			Help: "Rows removed or cleared by the cleanup job, by kind.",
+		}, []string{"kind"}),
+		CleanupFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "shortlink_cleanup_failures_total",
+			Help: "Cleanup steps that failed and will be tried again next run.",
+		}),
 	}
 	m.registry.MustRegister(
 		m.DBLinkLookups,
@@ -67,6 +87,10 @@ func New() *Metrics {
 		m.ClickEvents,
 		m.ClicksDropped,
 		m.ClickFlushFailures,
+		m.RateLimited,
+		m.CreatesRefused,
+		m.CleanupRows,
+		m.CleanupFailures,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -77,6 +101,12 @@ func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 }
 
-func (m *Metrics) ClickEvent(kind string)     { m.ClickEvents.WithLabelValues(kind).Inc() }
-func (m *Metrics) ClickDropped(reason string) { m.ClicksDropped.WithLabelValues(reason).Inc() }
-func (m *Metrics) ClickFlushFailed()          { m.ClickFlushFailures.Inc() }
+func (m *Metrics) ClickEvent(kind string)      { m.ClickEvents.WithLabelValues(kind).Inc() }
+func (m *Metrics) ClickDropped(reason string)  { m.ClicksDropped.WithLabelValues(reason).Inc() }
+func (m *Metrics) ClickFlushFailed()           { m.ClickFlushFailures.Inc() }
+func (m *Metrics) RateLimit(route string)      { m.RateLimited.WithLabelValues(route).Inc() }
+func (m *Metrics) CreateRefused(reason string) { m.CreatesRefused.WithLabelValues(reason).Inc() }
+func (m *Metrics) Cleaned(kind string, n int64) {
+	m.CleanupRows.WithLabelValues(kind).Add(float64(n))
+}
+func (m *Metrics) CleanupFailed() { m.CleanupFailures.Inc() }
