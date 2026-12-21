@@ -27,6 +27,12 @@ defaults:
     # Fresh ids tried when a generated code is reserved or already taken.
     # Either should be rare; this stops a bug from looping forever.
     create_attempts: 5
+    # New links per UTC day and links stored in total, across everyone.
+    # Reaching either pauses creating links (503); redirects carry on.
+    daily_cap: 10000
+    stored_cap: 100000
+    # How long a new link works for. 0s means links never expire.
+    expire_after: 0s
 
   database:
     max_conns: 10
@@ -67,13 +73,64 @@ defaults:
     dedupe_entries: 100000
     # Referring sites kept per link per day; the rest are counted as "other".
     referrers_per_day: 50
+    # New referrer rows per UTC day across the whole site. The Referer header
+    # can be faked, so without this one script could fill the database.
+    # Past it, new sites are counted as "other"; clicks are still counted.
+    new_referrers_per_day: 50000
+
+  rate_limits:
+    # One token bucket per visitor (an IPv4 address or an IPv6 /64).
+    # "burst" requests are allowed at once, then one more every "every".
+    # 60 links an hour.
+    create:
+      burst: 10
+      every: 1m
+    # 600 redirects a minute.
+    redirect:
+      burst: 120
+      every: 100ms
+    # A visitor's bucket is forgotten after this long without a request.
+    idle_after: 10m
+    # Visitors tracked at once for each bucket. When full, the one idle
+    # longest is forgotten, so memory stays bounded.
+    max_clients: 100000
+
+  cleanup:
+    # The cleanup job runs at startup and then this often.
+    interval: 1h
+    # Longest one run may take before it gives up until the next.
+    timeout: 1m
+    # Expired links are deleted this many at a time.
+    batch_size: 1000
+    # Expired links show "expired" for this long, then are deleted with their stats.
+    expired_grace: 168h
+    # The creator's IP hash is cleared once a link is this old (30 days).
+    creator_hash_retention: 720h
+    # Daily counters older than this are deleted (30 days).
+    counter_retention: 720h
 
 production:
+  links:
+    daily_cap: 200
+    stored_cap: 20000
+    # 30 days. Deleted 7 days later by the cleanup job.
+    expire_after: 720h
+  rate_limits:
+    # 10 links an hour.
+    create:
+      burst: 3
+      every: 6m
+    # 120 redirects a minute.
+    redirect:
+      burst: 60
+      every: 500ms
+    max_clients: 50000
   cache:
     # Render's free instance has 512 MB of memory.
     l1_entries: 2000
   clicks:
     dedupe_entries: 20000
+    new_referrers_per_day: 5000
   database:
     # Keep the pool small on the free tier.
     max_conns: 5

@@ -17,6 +17,8 @@ type Limits struct {
 	Database DatabaseLimits `yaml:"database"`
 	Cache    CacheLimits    `yaml:"cache"`
 	Clicks   ClickLimits    `yaml:"clicks"`
+	Rate     RateLimits     `yaml:"rate_limits"`
+	Cleanup  CleanupLimits  `yaml:"cleanup"`
 }
 
 type HTTPLimits struct {
@@ -29,6 +31,34 @@ const MaxStoredURLLength = 2048
 type LinkLimits struct {
 	MaxURLLength   int `yaml:"max_url_length"`
 	CreateAttempts int `yaml:"create_attempts"`
+	// DailyCap and StoredCap are shared by everyone; reaching either only
+	// pauses creating links, never redirects.
+	DailyCap  int64 `yaml:"daily_cap"`
+	StoredCap int64 `yaml:"stored_cap"`
+	// ExpireAfter of zero means links never expire.
+	ExpireAfter time.Duration `yaml:"expire_after"`
+}
+
+// Bucket is a token bucket: Burst requests at once, then one every Every.
+type Bucket struct {
+	Burst int           `yaml:"burst"`
+	Every time.Duration `yaml:"every"`
+}
+
+type RateLimits struct {
+	Create     Bucket        `yaml:"create"`
+	Redirect   Bucket        `yaml:"redirect"`
+	IdleAfter  time.Duration `yaml:"idle_after"`
+	MaxClients int           `yaml:"max_clients"`
+}
+
+type CleanupLimits struct {
+	Interval             time.Duration `yaml:"interval"`
+	Timeout              time.Duration `yaml:"timeout"`
+	BatchSize            int           `yaml:"batch_size"`
+	ExpiredGrace         time.Duration `yaml:"expired_grace"`
+	CreatorHashRetention time.Duration `yaml:"creator_hash_retention"`
+	CounterRetention     time.Duration `yaml:"counter_retention"`
 }
 
 type ServerLimits struct {
@@ -65,6 +95,9 @@ type ClickLimits struct {
 	DedupeWindow    time.Duration `yaml:"dedupe_window"`
 	DedupeEntries   int           `yaml:"dedupe_entries"`
 	ReferrersPerDay int           `yaml:"referrers_per_day"`
+	// NewReferrersPerDay caps new referrer rows across the whole site,
+	// because the Referer header can be faked to fill the database.
+	NewReferrersPerDay int `yaml:"new_referrers_per_day"`
 }
 
 type limitsFile struct {
@@ -123,6 +156,15 @@ func (l Limits) validate() error {
 	if l.Links.CreateAttempts < 1 {
 		errs = append(errs, errors.New("links.create_attempts must be at least 1"))
 	}
+	if l.Links.DailyCap < 1 {
+		errs = append(errs, errors.New("links.daily_cap must be at least 1"))
+	}
+	if l.Links.StoredCap < 1 {
+		errs = append(errs, errors.New("links.stored_cap must be at least 1"))
+	}
+	if l.Links.ExpireAfter < 0 {
+		errs = append(errs, errors.New("links.expire_after can't be negative (use 0s to turn expiry off)"))
+	}
 
 	if l.Database.MaxConns < 1 {
 		errs = append(errs, errors.New("database.max_conns must be at least 1"))
@@ -157,6 +199,23 @@ func (l Limits) validate() error {
 	positive("clicks.dedupe_window", l.Clicks.DedupeWindow)
 	atLeastOne("clicks.dedupe_entries", l.Clicks.DedupeEntries)
 	atLeastOne("clicks.referrers_per_day", l.Clicks.ReferrersPerDay)
+	atLeastOne("clicks.new_referrers_per_day", l.Clicks.NewReferrersPerDay)
+
+	bucket := func(name string, b Bucket) {
+		atLeastOne(name+".burst", b.Burst)
+		positive(name+".every", b.Every)
+	}
+	bucket("rate_limits.create", l.Rate.Create)
+	bucket("rate_limits.redirect", l.Rate.Redirect)
+	positive("rate_limits.idle_after", l.Rate.IdleAfter)
+	atLeastOne("rate_limits.max_clients", l.Rate.MaxClients)
+
+	positive("cleanup.interval", l.Cleanup.Interval)
+	positive("cleanup.timeout", l.Cleanup.Timeout)
+	atLeastOne("cleanup.batch_size", l.Cleanup.BatchSize)
+	positive("cleanup.expired_grace", l.Cleanup.ExpiredGrace)
+	positive("cleanup.creator_hash_retention", l.Cleanup.CreatorHashRetention)
+	positive("cleanup.counter_retention", l.Cleanup.CounterRetention)
 
 	return errors.Join(errs...)
 }
