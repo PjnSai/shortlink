@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PjnSai/shortlink/internal/config"
+	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/store"
 )
 
@@ -35,7 +36,7 @@ const (
 
 // Writer adds counts to the database in one transaction.
 type Writer interface {
-	AddClicks(ctx context.Context, days []store.DayCount, refs []store.RefCount, maxHosts int) error
+	AddClicks(ctx context.Context, days []store.DayCount, refs []store.RefCount, limits store.RefLimits) error
 }
 
 // Counters feeds /metrics. metrics.Metrics implements it.
@@ -113,7 +114,7 @@ func (a *Aggregator) Record(r *http.Request, linkID int64) {
 	ev := event{linkID: linkID, day: dayOf(a.now()), preview: isPreview(a.bots, r.UserAgent())}
 	if !ev.preview {
 		ev.host = referrerHost(r.Header.Get("Referer"))
-		ev.visitor = a.visitor(r.RemoteAddr, linkID)
+		ev.visitor = a.visitor(clientAddr(r), linkID)
 	}
 	select {
 	case a.events <- ev:
@@ -242,7 +243,8 @@ func (a *Aggregator) flush(ctx context.Context) bool {
 
 	ctx, cancel := context.WithTimeout(ctx, a.limits.FlushTimeout)
 	defer cancel()
-	if err := a.w.AddClicks(ctx, days, refs, a.limits.ReferrersPerDay); err != nil {
+	refLimits := store.RefLimits{PerLink: a.limits.ReferrersPerDay, NewSites: a.limits.NewReferrersPerDay}
+	if err := a.w.AddClicks(ctx, days, refs, refLimits); err != nil {
 		if a.counters != nil {
 			a.counters.ClickFlushFailed()
 		}
@@ -258,9 +260,9 @@ func (a *Aggregator) pending() int { return len(a.days) + len(a.refs) }
 
 // visitor is an HMAC of the address and the link, so the same person on two
 // links isn't treated as a repeat, and the raw address is never kept.
-func (a *Aggregator) visitor(remoteAddr string, linkID int64) [16]byte {
+func (a *Aggregator) visitor(addr string, linkID int64) [16]byte {
 	mac := hmac.New(sha256.New, a.key)
-	_, _ = mac.Write([]byte(visitorAddr(remoteAddr)))
+	_, _ = mac.Write([]byte(visitorAddr(addr)))
 	_, _ = mac.Write([]byte{0})
 	_, _ = mac.Write([]byte(strconv.FormatInt(linkID, 10)))
 	var out [16]byte
@@ -268,24 +270,27 @@ func (a *Aggregator) visitor(remoteAddr string, linkID int64) [16]byte {
 	return out
 }
 
-// visitorAddr groups IPv6 addresses by their /64, because one home or phone
-// is given a whole /64 and could otherwise look like endless new visitors.
-func visitorAddr(remoteAddr string) string {
-	host, _, err := net.SplitHostPort(remoteAddr)
+// clientAddr is the visitor's address as the router worked it out, through
+// any trusted proxies. The connection address is only used when that's
+// missing, as in tests that call Record directly.
+func clientAddr(r *http.Request) string {
+	if addr, ok := limits.Client(r.Context()); ok {
+		return addr.String()
+	}
+	return r.RemoteAddr
+}
+
+// visitorAddr groups IPv6 addresses by their /64 (see limits.Group).
+func visitorAddr(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = remoteAddr
+		host = addr
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
 		return host
 	}
-	ip = ip.Unmap()
-	if ip.Is6() {
-		if p, err := ip.Prefix(64); err == nil {
-			return p.String()
-		}
-	}
-	return ip.String()
+	return limits.Group(ip)
 }
 
 func (a *Aggregator) count(kind string) {

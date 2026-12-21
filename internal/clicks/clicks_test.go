@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/PjnSai/shortlink/internal/config"
+	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/store"
 )
 
@@ -20,7 +22,7 @@ type fakeWriter struct {
 	mu       sync.Mutex
 	err      error
 	calls    int
-	maxHosts int
+	limits   store.RefLimits
 	clicks   map[int64]int64
 	previews map[int64]int64
 	refs     map[string]int64
@@ -30,14 +32,14 @@ func newFakeWriter() *fakeWriter {
 	return &fakeWriter{clicks: map[int64]int64{}, previews: map[int64]int64{}, refs: map[string]int64{}}
 }
 
-func (f *fakeWriter) AddClicks(_ context.Context, days []store.DayCount, refs []store.RefCount, maxHosts int) error {
+func (f *fakeWriter) AddClicks(_ context.Context, days []store.DayCount, refs []store.RefCount, limits store.RefLimits) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	if f.err != nil {
 		return f.err
 	}
-	f.maxHosts = maxHosts
+	f.limits = limits
 	for _, d := range days {
 		f.clicks[d.LinkID] += d.Clicks
 		f.previews[d.LinkID] += d.Previews
@@ -99,6 +101,8 @@ func testLimits() config.ClickLimits {
 		DedupeWindow:    30 * time.Second,
 		DedupeEntries:   1000,
 		ReferrersPerDay: 50,
+		// Set apart from the per-link value so a mix-up shows.
+		NewReferrersPerDay: 5000,
 	}
 }
 
@@ -178,8 +182,8 @@ func TestCountsAreCorrectAfterAFlush(t *testing.T) {
 	if w.refs["news.example.org"] != 5 || w.refs[HostDirect] != 2 {
 		t.Errorf("referrers = %v, want news.example.org 5 and direct 2", w.refs)
 	}
-	if w.maxHosts != 50 {
-		t.Errorf("referrer cap passed to the store = %d, want 50", w.maxHosts)
+	if w.limits != (store.RefLimits{PerLink: 50, NewSites: 5000}) {
+		t.Errorf("referrer caps passed to the store = %+v, want 50 per link and 5000 new sites", w.limits)
 	}
 	if c.events[KindClick] != 7 {
 		t.Errorf("click events = %d, want 7", c.events[KindClick])
@@ -434,5 +438,28 @@ func TestRetryWaitDoublesUpToTheLimit(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("waits = %v, want %v", got, want)
 		}
+	}
+}
+
+// The router stores the visitor's address read through trusted proxies.
+// Behind a proxy every connection comes from the proxy, so using it for the
+// repeat check would treat different visitors as one.
+func TestRepeatCheckUsesTheRoutersClientAddress(t *testing.T) {
+	a, _, c, _ := newTestAggregator(t, testLimits())
+	behindProxy := func(client string) *http.Request {
+		r := visit("10.0.0.5:41000", browser, "")
+		return r.WithContext(limits.WithClient(r.Context(), netip.MustParseAddr(client)))
+	}
+
+	record(a, behindProxy("203.0.113.1"), 1)
+	record(a, behindProxy("203.0.113.2"), 1)
+	if c.events[KindClick] != 2 || c.events[KindRepeat] != 0 {
+		t.Errorf("two visitors behind one proxy: events = %v, want 2 clicks", c.events)
+	}
+
+	r := visit("10.0.0.6:5000", browser, "")
+	record(a, r.WithContext(limits.WithClient(r.Context(), netip.MustParseAddr("203.0.113.1"))), 1)
+	if c.events[KindRepeat] != 1 {
+		t.Errorf("same visitor through another proxy connection: events = %v, want 1 repeat", c.events)
 	}
 }

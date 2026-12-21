@@ -32,6 +32,10 @@ var (
 		Title:   "Link expired",
 		Message: "This short link has expired and no longer goes anywhere.",
 	}
+	TooManyRequests = Page{
+		Title:   "Too many requests",
+		Message: "Too many links have been opened from your network in a short time. Please wait a moment and try again.",
+	}
 	ServerError = Page{
 		Title:   "Something went wrong",
 		Message: "The link couldn't be opened just now. Please try again in a moment.",

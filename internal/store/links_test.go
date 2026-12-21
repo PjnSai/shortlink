@@ -41,6 +41,9 @@ func testLink(id int64, code string) NewLink {
 	}
 }
 
+// roomy caps never get in the way of tests about other things.
+var roomy = Caps{Day: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC), Daily: 1_000_000, Stored: 1_000_000}
+
 func wantCheckViolation(t *testing.T, err error) {
 	t.Helper()
 	var pgErr *pgconn.PgError
@@ -62,7 +65,7 @@ func TestLinks(t *testing.T) {
 		in := testLink(id, "abc1234")
 		in.ExpiresAt = &expires
 
-		created, err := s.Insert(ctx, in)
+		created, err := s.Insert(ctx, in, roomy)
 		if err != nil {
 			t.Fatalf("Insert: %v", err)
 		}
@@ -96,11 +99,11 @@ func TestLinks(t *testing.T) {
 
 	t.Run("duplicate code", func(t *testing.T) {
 		id, _ := s.NextID(ctx)
-		if _, err := s.Insert(ctx, testLink(id, "dup1234")); err != nil {
+		if _, err := s.Insert(ctx, testLink(id, "dup1234"), roomy); err != nil {
 			t.Fatal(err)
 		}
 		id2, _ := s.NextID(ctx)
-		if _, err := s.Insert(ctx, testLink(id2, "dup1234")); !errors.Is(err, ErrCodeTaken) {
+		if _, err := s.Insert(ctx, testLink(id2, "dup1234"), roomy); !errors.Is(err, ErrCodeTaken) {
 			t.Errorf("error = %v, want ErrCodeTaken", err)
 		}
 	})
@@ -132,7 +135,7 @@ func TestLinks(t *testing.T) {
 						errs <- err
 						return
 					}
-					if _, err := s.Insert(ctx, testLink(id, code)); err != nil {
+					if _, err := s.Insert(ctx, testLink(id, code), roomy); err != nil {
 						errs <- err
 						return
 					}
@@ -164,21 +167,21 @@ func TestLinks(t *testing.T) {
 		id, _ := s.NextID(ctx)
 
 		bad := testLink(id, "short")
-		_, err := s.Insert(ctx, bad)
+		_, err := s.Insert(ctx, bad, roomy)
 		wantCheckViolation(t, err)
 
 		bad = testLink(id, "bad-123")
-		_, err = s.Insert(ctx, bad)
+		_, err = s.Insert(ctx, bad, roomy)
 		wantCheckViolation(t, err)
 
 		bad = testLink(id, "long123")
 		bad.TargetURL = "https://example.com/" + strings.Repeat("a", 2048)
-		_, err = s.Insert(ctx, bad)
+		_, err = s.Insert(ctx, bad, roomy)
 		wantCheckViolation(t, err)
 
 		bad = testLink(id, "hash123")
 		bad.ManageTokenHash = []byte("too short")
-		_, err = s.Insert(ctx, bad)
+		_, err = s.Insert(ctx, bad, roomy)
 		wantCheckViolation(t, err)
 
 		_, err = s.pool.Exec(ctx, "UPDATE links SET status = 'deleted' WHERE code = 'abc1234'")
@@ -187,7 +190,7 @@ func TestLinks(t *testing.T) {
 
 	t.Run("set status", func(t *testing.T) {
 		id, _ := s.NextID(ctx)
-		if _, err := s.Insert(ctx, testLink(id, "sts1234")); err != nil {
+		if _, err := s.Insert(ctx, testLink(id, "sts1234"), roomy); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.SetStatus(ctx, "sts1234", StatusDisabled); err != nil {

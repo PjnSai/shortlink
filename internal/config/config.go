@@ -2,11 +2,13 @@
 package config
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -18,6 +20,13 @@ const (
 // MinCodegenKeyBytes matches codegen.MinKeyLength.
 const MinCodegenKeyBytes = 32
 
+// MinIPHashKeyBytes is the length of an HMAC-SHA256 output, the usual
+// minimum for its key.
+const MinIPHashKeyBytes = 32
+
+// MaxProxyHops matches limits.MaxProxyHops.
+const MaxProxyHops = 5
+
 type Config struct {
 	Env         string
 	HTTPAddr    string
@@ -27,7 +36,13 @@ type Config struct {
 	PublicBaseURL string
 	PublicHost    string
 	CodegenKey    []byte
-	BlocklistFile string
+	// IPHashKey keys the creator IP hash. It must stay the same across
+	// restarts so the admin can match a creator's links.
+	IPHashKey []byte
+	// TrustProxyHops is how many proxies in front of the server add to
+	// X-Forwarded-For. 0 means the connection address is the visitor.
+	TrustProxyHops int
+	BlocklistFile  string
 	// PreviewBotsFile lists User-Agent parts of link-preview fetchers.
 	PreviewBotsFile string
 	RedisURL        string
@@ -65,7 +80,16 @@ func load(getenv func(string) string) (Config, error) {
 		errs = append(errs, err)
 	}
 	var err error
-	if cfg.CodegenKey, err = parseCodegenKey(getenv("CODEGEN_KEY")); err != nil {
+	if cfg.CodegenKey, err = parseKey("CODEGEN_KEY", getenv("CODEGEN_KEY"), MinCodegenKeyBytes); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.IPHashKey, err = parseKey("IP_HASH_KEY", getenv("IP_HASH_KEY"), MinIPHashKeyBytes); err != nil {
+		errs = append(errs, err)
+	} else if cfg.CodegenKey != nil && bytes.Equal(cfg.IPHashKey, cfg.CodegenKey) {
+		// One leaked key shouldn't weaken two controls.
+		errs = append(errs, errors.New("IP_HASH_KEY must be different from CODEGEN_KEY"))
+	}
+	if cfg.TrustProxyHops, err = parseProxyHops(getenv("TRUST_PROXY_HOPS"), cfg.Env); err != nil {
 		errs = append(errs, err)
 	}
 	if cfg.PublicBaseURL, cfg.PublicHost, err = parseBaseURL(getenv("PUBLIC_BASE_URL"), cfg.Env); err != nil {
@@ -158,19 +182,35 @@ func parseSwitch(name, raw string, fallback bool) (bool, error) {
 	return false, fmt.Errorf("%s must be true or false", name)
 }
 
-// parseCodegenKey never puts the key in its errors.
-func parseCodegenKey(raw string) ([]byte, error) {
+// parseKey reads a hex secret. It never puts the key in its errors.
+func parseKey(name, raw string, minBytes int) ([]byte, error) {
 	if raw == "" {
-		return nil, errors.New("CODEGEN_KEY is required")
+		return nil, fmt.Errorf("%s is required", name)
 	}
 	key, err := hex.DecodeString(raw)
 	if err != nil {
-		return nil, errors.New("CODEGEN_KEY must be hex")
+		return nil, fmt.Errorf("%s must be hex", name)
 	}
-	if len(key) < MinCodegenKeyBytes {
-		return nil, fmt.Errorf("CODEGEN_KEY must be at least %d hex characters (%d bytes)", 2*MinCodegenKeyBytes, MinCodegenKeyBytes)
+	if len(key) < minBytes {
+		return nil, fmt.Errorf("%s must be at least %d hex characters (%d bytes)", name, 2*minBytes, minBytes)
 	}
 	return key, nil
+}
+
+// parseProxyHops has no default in production: guessing too high lets
+// visitors fake their address, and too low puts everyone in one bucket.
+func parseProxyHops(raw, env string) (int, error) {
+	if raw == "" {
+		if env == EnvProduction {
+			return 0, errors.New("TRUST_PROXY_HOPS is required in production")
+		}
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > MaxProxyHops {
+		return 0, fmt.Errorf("TRUST_PROXY_HOPS must be a whole number from 0 to %d", MaxProxyHops)
+	}
+	return n, nil
 }
 
 func parseBaseURL(raw, env string) (base, host string, err error) {

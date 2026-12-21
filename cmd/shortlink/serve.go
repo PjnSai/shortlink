@@ -7,10 +7,12 @@ import (
 	"net/http"
 
 	"github.com/PjnSai/shortlink/internal/cache"
+	"github.com/PjnSai/shortlink/internal/cleanup"
 	"github.com/PjnSai/shortlink/internal/clicks"
 	"github.com/PjnSai/shortlink/internal/codegen"
 	"github.com/PjnSai/shortlink/internal/config"
 	"github.com/PjnSai/shortlink/internal/httpapi"
+	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/metrics"
 	"github.com/PjnSai/shortlink/internal/store"
 	"github.com/PjnSai/shortlink/internal/validate"
@@ -83,7 +85,21 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		<-clicksDone
 	}()
 
-	limits := cfg.Limits.Server
+	// Stopped by a deferred call too, so a run in progress ends before the
+	// pool is closed.
+	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
+	cleanupDone := make(chan struct{})
+	go func() {
+		cleanup.New(links, cfg.Limits.Cleanup, logger, m).Run(cleanupCtx)
+		close(cleanupDone)
+	}()
+	defer func() {
+		stopCleanup()
+		<-cleanupDone
+	}()
+
+	rl := cfg.Limits.Rate
+	server := cfg.Limits.Server
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpapi.NewRouter(httpapi.Deps{
@@ -93,6 +109,16 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			Lookup:         lookup,
 			Clicks:         counter,
 			Metrics:        metricsPage,
+			Counters:       m,
+			TrustProxyHops: cfg.TrustProxyHops,
+			CreateLimit:    limits.NewLimiter(rl.Create.Burst, rl.Create.Every, rl.IdleAfter, rl.MaxClients),
+			RedirectLimit:  limits.NewLimiter(rl.Redirect.Burst, rl.Redirect.Every, rl.IdleAfter, rl.MaxClients),
+			CreatorKey:     cfg.IPHashKey,
+			Caps: httpapi.LinkCaps{
+				Daily:       cfg.Limits.Links.DailyCap,
+				Stored:      cfg.Limits.Links.StoredCap,
+				ExpireAfter: cfg.Limits.Links.ExpireAfter,
+			},
 			Codes:          codes,
 			URLs:           urls,
 			BaseURL:        cfg.PublicBaseURL,
@@ -101,16 +127,17 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			MaxBodyBytes:   cfg.Limits.HTTP.MaxBodyBytes,
 			CreateAttempts: cfg.Limits.Links.CreateAttempts,
 		}),
-		ReadHeaderTimeout: limits.ReadHeaderTimeout,
-		ReadTimeout:       limits.ReadTimeout,
-		WriteTimeout:      limits.WriteTimeout,
-		IdleTimeout:       limits.IdleTimeout,
-		MaxHeaderBytes:    limits.MaxHeaderBytes,
+		ReadHeaderTimeout: server.ReadHeaderTimeout,
+		ReadTimeout:       server.ReadTimeout,
+		WriteTimeout:      server.WriteTimeout,
+		IdleTimeout:       server.IdleTimeout,
+		MaxHeaderBytes:    server.MaxHeaderBytes,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("listening", "addr", cfg.HTTPAddr, "env", cfg.Env, "base_url", cfg.PublicBaseURL)
+		logger.Info("listening", "addr", cfg.HTTPAddr, "env", cfg.Env, "base_url", cfg.PublicBaseURL,
+			"trust_proxy_hops", cfg.TrustProxyHops)
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -125,7 +152,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 
 	logger.Info("shutting down")
 	// The signal context is already cancelled, so shutdown gets a fresh one.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), limits.ShutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), server.ShutdownTimeout)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
 }
