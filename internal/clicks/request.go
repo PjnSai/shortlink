@@ -15,7 +15,7 @@ import (
 // Referrer hosts that aren't real host names. "other" also holds hosts
 // past the daily limit, which the store applies.
 const (
-	HostDirect = "direct"
+	HostDirect = store.ReferrerDirect
 	HostOther  = store.ReferrerOther
 )
 
