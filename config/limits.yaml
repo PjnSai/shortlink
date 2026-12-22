@@ -33,6 +33,32 @@ defaults:
     stored_cap: 100000
     # How long a new link works for. 0s means links never expire.
     expire_after: 0s
+    # Codes are scrambled ids. One that unscrambles to an id this far above the
+    # highest given out was never issued, so it gets a 404 without a database
+    # lookup. The gap covers ids another server gives out during a deploy.
+    never_issued_margin: 10000
+    # Wait between tries to read the highest id if the database is down at startup.
+    never_issued_retry: 1m
+    # New links wait until stored codes are known to match CODEGEN_KEY. The
+    # first check reads every code; later ones read a single row. A create
+    # gives up waiting (503) before the check itself does.
+    key_check_timeout: 30s
+    key_check_wait: 5s
+
+  manage:
+    # Days of clicks and number of referring sites shown on the manage page.
+    stats_days: 30
+    top_referrers: 10
+
+  invites:
+    # Used by "shortlink invite create" when --uses or --days is left out (30 days).
+    default_uses: 20
+    expire_after: 720h
+    # Invite mode is read when a request needs it and remembered this long,
+    # so switching it can take this long to show.
+    mode_cache: 10s
+    # If it can't be read in this time, no link is created.
+    mode_timeout: 2s
 
   database:
     max_conns: 10
@@ -42,8 +68,8 @@ defaults:
     ready_check_timeout: 2s
 
   cache:
-    # Links kept in this server's memory. A changed link is cleared at once,
-    # so the TTL only matters if a clear is ever missed.
+    # Codes kept in this server's memory: unknown ones, and just-changed links.
+    # Links themselves are only kept here when running without Redis, for l1_ttl.
     l1_entries: 10000
     l1_ttl: 5m
     # Unknown codes are remembered in memory (not in Redis), so asking for
@@ -52,6 +78,21 @@ defaults:
     redis_ttl: 24h
     # Each Redis call gives up after this long and the database answers instead.
     redis_timeout: 50ms
+    # Render's free cache allows 50 connections, and two servers overlap
+    # during a deploy.
+    redis_max_conns: 10
+    # Longest one lookup or delete may take.
+    lookup_timeout: 5s
+    delete_timeout: 5s
+    # After a link is deleted or disabled it isn't cached again for this long,
+    # so a lookup that was already running can't bring the old copy back.
+    # Must be at least twice the two timeouts above added together.
+    change_marker: 60s
+    # Then it's cleared once more, when every lookup that was running has
+    # ended, in case Redis restarted and lost the marker. If Redis is down,
+    # that's tried again this often. A server that's stopping waits for it.
+    clear_again_after: 6s
+    clear_retry: 10s
     # After this many Redis failures in a row, skip Redis for the cooldown.
     breaker_failures: 5
     breaker_cooldown: 30s
@@ -89,6 +130,10 @@ defaults:
     redirect:
       burst: 120
       every: 100ms
+    # 60 requests a minute to view, delete or change the key of a link.
+    manage:
+      burst: 10
+      every: 1s
     # A visitor's bucket is forgotten after this long without a request.
     idle_after: 10m
     # Visitors tracked at once for each bucket. When full, the one idle
@@ -124,6 +169,10 @@ production:
     redirect:
       burst: 60
       every: 500ms
+    # 20 manage requests a minute.
+    manage:
+      burst: 5
+      every: 3s
     max_clients: 50000
   cache:
     # Render's free instance has 512 MB of memory.
