@@ -49,6 +49,9 @@ type NewLink struct {
 	ExpiresAt       *time.Time
 	// CreatorIPHash is the keyed hash from limits.CreatorHash, never an address.
 	CreatorIPHash []byte
+	// InviteHash is set when creating needs an invite code. One use of the
+	// code is counted along with the insert.
+	InviteHash []byte
 }
 
 // Caps are checked in the same transaction as the insert.
@@ -80,10 +83,11 @@ func (s *Links) NextID(ctx context.Context) (int64, error) {
 	return id, nil
 }
 
-// Insert stores a link if both caps allow it. The daily counter row is
-// updated first, which locks it until the transaction ends, so parallel
-// creates take turns and can't overshoot either cap. If anything fails the
-// counter goes back to where it was.
+// Insert stores a link if both caps allow it and the invite code, if one is
+// needed, can be used. Adding to the daily counter locks its row until the
+// transaction ends, so parallel creates take turns and can't overshoot
+// either cap. If anything fails, the counter and the invite code's use count
+// go back to where they were.
 func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 	if c.Daily < 1 || c.Stored < 1 {
 		return Link{}, errors.New("insert link: caps must be set")
@@ -93,8 +97,8 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		ON CONFLICT (day, name) DO UPDATE SET value = daily_counters.value + 1
 		RETURNING value`
 	const insert = `
-		INSERT INTO links (id, code, target_url, target_host, manage_token_hash, expires_at, creator_ip_hash)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO links (id, code, target_url, target_host, manage_token_hash, expires_at, creator_ip_hash, invite_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING status, created_at`
 
 	out := Link{
@@ -105,6 +109,15 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		ExpiresAt:  l.ExpiresAt,
 	}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// Before the counter, so a wrong code never holds up other creates.
+		var inviteID *int64
+		if l.InviteHash != nil {
+			id, err := useInvite(ctx, tx, l.InviteHash)
+			if err != nil {
+				return err
+			}
+			inviteID = &id
+		}
 		var today int64
 		if err := tx.QueryRow(ctx, bump, c.Day).Scan(&today); err != nil {
 			return err
@@ -119,11 +132,11 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		if stored >= c.Stored {
 			return ErrStorageFull
 		}
-		return tx.QueryRow(ctx, insert, l.ID, l.Code, l.TargetURL, l.TargetHost, l.ManageTokenHash, l.ExpiresAt, l.CreatorIPHash).
+		return tx.QueryRow(ctx, insert, l.ID, l.Code, l.TargetURL, l.TargetHost, l.ManageTokenHash, l.ExpiresAt, l.CreatorIPHash, inviteID).
 			Scan(&out.Status, &out.CreatedAt)
 	})
 	if err != nil {
-		if errors.Is(err, ErrDailyCap) || errors.Is(err, ErrStorageFull) {
+		if errors.Is(err, ErrDailyCap) || errors.Is(err, ErrStorageFull) || errors.Is(err, ErrInviteInvalid) {
 			return Link{}, err
 		}
 		var pgErr *pgconn.PgError
