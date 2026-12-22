@@ -87,11 +87,40 @@ func (g *Generator) Code(id int64) (string, error) {
 	return code, nil
 }
 
+// ID is the reverse of Code. Any well-formed code gives some id, whether or
+// not that id was ever used.
+func (g *Generator) ID(code string) (int64, bool) {
+	if !Valid(code) {
+		return 0, false
+	}
+	var v uint64
+	for i := range len(code) {
+		v = v*62 + uint64(strings.IndexByte(alphabet, code[i])) //nolint:gosec // Valid checked every character
+	}
+
+	// The same cycle walk as Code, backwards.
+	h := hmac.New(sha256.New, g.key)
+	v = unpermute(h, v)
+	for v >= codeSpace {
+		v = unpermute(h, v)
+	}
+	return int64(v), true //nolint:gosec // below codeSpace
+}
+
 func permute(h hash.Hash, v uint64) uint64 {
 	left := v >> halfBits
 	right := v & halfMask
 	for round := byte(0); round < rounds; round++ {
 		left, right = right, left^roundValue(h, round, right)
+	}
+	return left<<halfBits | right
+}
+
+func unpermute(h hash.Hash, v uint64) uint64 {
+	left := v >> halfBits
+	right := v & halfMask
+	for round := rounds - 1; round >= 0; round-- {
+		left, right = right^roundValue(h, byte(round), left), left
 	}
 	return left<<halfBits | right
 }
