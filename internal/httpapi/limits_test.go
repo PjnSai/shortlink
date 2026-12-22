@@ -21,6 +21,8 @@ type fakeCounters struct {
 	mu      sync.Mutex
 	limited map[string]int
 	refused map[string]int
+	// neverIssued counts codes refused without a lookup.
+	neverIssued int
 }
 
 func newFakeCounters() *fakeCounters {
@@ -37,6 +39,12 @@ func (c *fakeCounters) CreateRefused(reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.refused[reason]++
+}
+
+func (c *fakeCounters) NeverIssuedCode() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.neverIssued++
 }
 
 // send makes a request as if from the given address.
@@ -301,6 +309,9 @@ func TestRouterRefusesToRunWithoutLimits(t *testing.T) {
 	for name, change := range map[string]func(*Deps){
 		"no create limit":   func(d *Deps) { d.CreateLimit = nil },
 		"no redirect limit": func(d *Deps) { d.RedirectLimit = nil },
+		"no manage limit":   func(d *Deps) { d.ManageLimit = nil },
+		"no invite mode":    func(d *Deps) { d.Invites = nil },
+		"no stats limits":   func(d *Deps) { d.StatsDays, d.TopReferrers = 0, 0 },
 		"no creator key":    func(d *Deps) { d.CreatorKey = nil },
 		"no daily cap":      func(d *Deps) { d.Caps.Daily = 0 },
 		"no stored cap":     func(d *Deps) { d.Caps.Stored = 0 },

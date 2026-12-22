@@ -30,6 +30,7 @@ type Metrics struct {
 	ClickFlushFailures prometheus.Counter
 	RateLimited        *prometheus.CounterVec
 	CreatesRefused     *prometheus.CounterVec
+	NeverIssued        prometheus.Counter
 	CleanupRows        *prometheus.CounterVec
 	CleanupFailures    prometheus.Counter
 }
@@ -69,8 +70,12 @@ func New() *Metrics {
 		}, []string{"route"}),
 		CreatesRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "shortlink_creates_refused_total",
-			Help: "Link creations refused by a site-wide cap, by cap.",
-		}, []string{"cap"}),
+			Help: "Link creations refused by a site-wide cap, the invite check or the key check, by reason.",
+		}, []string{"reason"}),
+		NeverIssued: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "shortlink_never_issued_codes_total",
+			Help: "Requests for codes that were never given out, answered without a lookup.",
+		}),
 		CleanupRows: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "shortlink_cleanup_rows_total",
 			Help: "Rows removed or cleared by the cleanup job, by kind.",
@@ -89,6 +94,7 @@ func New() *Metrics {
 		m.ClickFlushFailures,
 		m.RateLimited,
 		m.CreatesRefused,
+		m.NeverIssued,
 		m.CleanupRows,
 		m.CleanupFailures,
 		collectors.NewGoCollector(),
@@ -106,6 +112,7 @@ func (m *Metrics) ClickDropped(reason string)  { m.ClicksDropped.WithLabelValues
 func (m *Metrics) ClickFlushFailed()           { m.ClickFlushFailures.Inc() }
 func (m *Metrics) RateLimit(route string)      { m.RateLimited.WithLabelValues(route).Inc() }
 func (m *Metrics) CreateRefused(reason string) { m.CreatesRefused.WithLabelValues(reason).Inc() }
+func (m *Metrics) NeverIssuedCode()            { m.NeverIssued.Inc() }
 func (m *Metrics) Cleaned(kind string, n int64) {
 	m.CleanupRows.WithLabelValues(kind).Add(float64(n))
 }
