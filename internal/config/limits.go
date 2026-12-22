@@ -14,6 +14,8 @@ type Limits struct {
 	Server   ServerLimits   `yaml:"server"`
 	HTTP     HTTPLimits     `yaml:"http"`
 	Links    LinkLimits     `yaml:"links"`
+	Manage   ManageLimits   `yaml:"manage"`
+	Invites  InviteLimits   `yaml:"invites"`
 	Database DatabaseLimits `yaml:"database"`
 	Cache    CacheLimits    `yaml:"cache"`
 	Clicks   ClickLimits    `yaml:"clicks"`
@@ -37,6 +39,29 @@ type LinkLimits struct {
 	StoredCap int64 `yaml:"stored_cap"`
 	// ExpireAfter of zero means links never expire.
 	ExpireAfter time.Duration `yaml:"expire_after"`
+	// Codes for ids more than NeverIssuedMargin above the highest one used
+	// are refused without a lookup.
+	NeverIssuedMargin int64 `yaml:"never_issued_margin"`
+	// KeyCheckTimeout bounds the check that stored codes match CODEGEN_KEY,
+	// and KeyCheckWait how long one create waits for it.
+	KeyCheckTimeout time.Duration `yaml:"key_check_timeout"`
+	KeyCheckWait    time.Duration `yaml:"key_check_wait"`
+	// NeverIssuedRetry is the wait between attempts to read the highest id
+	// at startup. The check is off until one succeeds.
+	NeverIssuedRetry time.Duration `yaml:"never_issued_retry"`
+}
+
+// ManageLimits bound what the manage page shows.
+type ManageLimits struct {
+	StatsDays    int `yaml:"stats_days"`
+	TopReferrers int `yaml:"top_referrers"`
+}
+
+type InviteLimits struct {
+	DefaultUses int           `yaml:"default_uses"`
+	ExpireAfter time.Duration `yaml:"expire_after"`
+	ModeCache   time.Duration `yaml:"mode_cache"`
+	ModeTimeout time.Duration `yaml:"mode_timeout"`
 }
 
 // Bucket is a token bucket: Burst requests at once, then one every Every.
@@ -48,6 +73,7 @@ type Bucket struct {
 type RateLimits struct {
 	Create     Bucket        `yaml:"create"`
 	Redirect   Bucket        `yaml:"redirect"`
+	Manage     Bucket        `yaml:"manage"`
 	IdleAfter  time.Duration `yaml:"idle_after"`
 	MaxClients int           `yaml:"max_clients"`
 }
@@ -82,6 +108,12 @@ type CacheLimits struct {
 	NotFoundTTL     time.Duration `yaml:"not_found_ttl"`
 	RedisTTL        time.Duration `yaml:"redis_ttl"`
 	RedisTimeout    time.Duration `yaml:"redis_timeout"`
+	RedisMaxConns   int           `yaml:"redis_max_conns"`
+	LookupTimeout   time.Duration `yaml:"lookup_timeout"`
+	DeleteTimeout   time.Duration `yaml:"delete_timeout"`
+	ChangeMarker    time.Duration `yaml:"change_marker"`
+	ClearAgainAfter time.Duration `yaml:"clear_again_after"`
+	ClearRetry      time.Duration `yaml:"clear_retry"`
 	BreakerFailures int           `yaml:"breaker_failures"`
 	BreakerCooldown time.Duration `yaml:"breaker_cooldown"`
 }
@@ -166,6 +198,16 @@ func (l Limits) validate() error {
 		errs = append(errs, errors.New("links.expire_after can't be negative (use 0s to turn expiry off)"))
 	}
 
+	if l.Links.NeverIssuedMargin < 1 {
+		errs = append(errs, errors.New("links.never_issued_margin must be at least 1"))
+	}
+	positive("links.never_issued_retry", l.Links.NeverIssuedRetry)
+	positive("links.key_check_timeout", l.Links.KeyCheckTimeout)
+	positive("links.key_check_wait", l.Links.KeyCheckWait)
+	if l.Links.KeyCheckWait >= l.Server.WriteTimeout {
+		errs = append(errs, errors.New("links.key_check_wait must be shorter than server.write_timeout"))
+	}
+
 	if l.Database.MaxConns < 1 {
 		errs = append(errs, errors.New("database.max_conns must be at least 1"))
 	}
@@ -179,6 +221,22 @@ func (l Limits) validate() error {
 	positive("cache.not_found_ttl", l.Cache.NotFoundTTL)
 	positive("cache.redis_ttl", l.Cache.RedisTTL)
 	positive("cache.redis_timeout", l.Cache.RedisTimeout)
+	if l.Cache.RedisMaxConns < 1 {
+		errs = append(errs, errors.New("cache.redis_max_conns must be at least 1"))
+	}
+	positive("cache.lookup_timeout", l.Cache.LookupTimeout)
+	positive("cache.delete_timeout", l.Cache.DeleteTimeout)
+	// Twice over, so clock drift or a slow reply can't use up the gap.
+	if l.Cache.ChangeMarker < 2*(l.Cache.LookupTimeout+l.Cache.DeleteTimeout) {
+		errs = append(errs, errors.New("cache.change_marker must be at least twice lookup_timeout plus delete_timeout"))
+	}
+	if l.Cache.ClearAgainAfter <= l.Cache.LookupTimeout+l.Cache.RedisTimeout {
+		errs = append(errs, errors.New("cache.clear_again_after must be longer than lookup_timeout plus redis_timeout"))
+	}
+	if l.Cache.ClearAgainAfter >= l.Server.ShutdownTimeout {
+		errs = append(errs, errors.New("cache.clear_again_after must be shorter than server.shutdown_timeout"))
+	}
+	positive("cache.clear_retry", l.Cache.ClearRetry)
 	if l.Cache.BreakerFailures < 1 {
 		errs = append(errs, errors.New("cache.breaker_failures must be at least 1"))
 	}
@@ -189,6 +247,13 @@ func (l Limits) validate() error {
 			errs = append(errs, fmt.Errorf("%s must be at least 1", name))
 		}
 	}
+	atLeastOne("manage.stats_days", l.Manage.StatsDays)
+	atLeastOne("manage.top_referrers", l.Manage.TopReferrers)
+	atLeastOne("invites.default_uses", l.Invites.DefaultUses)
+	positive("invites.expire_after", l.Invites.ExpireAfter)
+	positive("invites.mode_cache", l.Invites.ModeCache)
+	positive("invites.mode_timeout", l.Invites.ModeTimeout)
+
 	atLeastOne("clicks.buffer", l.Clicks.Buffer)
 	positive("clicks.flush_interval", l.Clicks.FlushInterval)
 	positive("clicks.flush_timeout", l.Clicks.FlushTimeout)
@@ -207,6 +272,7 @@ func (l Limits) validate() error {
 	}
 	bucket("rate_limits.create", l.Rate.Create)
 	bucket("rate_limits.redirect", l.Rate.Redirect)
+	bucket("rate_limits.manage", l.Rate.Manage)
 	positive("rate_limits.idle_after", l.Rate.IdleAfter)
 	atLeastOne("rate_limits.max_clients", l.Rate.MaxClients)
 

@@ -131,6 +131,12 @@ func testDeps(logs io.Writer, links *fakeLinks) Deps {
 		// Roomy enough that tests about other things never hit them.
 		CreateLimit:    limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
 		RedirectLimit:  limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		ManageLimit:    limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		StatsDays:      30,
+		TopReferrers:   10,
+		Invites:        &fakeInviteMode{},
+		Key:            &fakeKeyCheck{},
+		KeyWait:        50 * time.Millisecond,
 		CreatorKey:     testCreatorKey,
 		Caps:           LinkCaps{Daily: 1000, Stored: 1000},
 		Codes:          gen,
@@ -417,8 +423,11 @@ func TestStoreErrorsAreHidden(t *testing.T) {
 	}
 
 	rec = get(t, h, http.MethodGet, "/abc1234")
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("redirect status = %d, want 500", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "30" {
+		t.Errorf("redirect status = %d, Retry-After %q; want 503 and 30", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if !strings.Contains(rec.Body.String(), "Temporarily unavailable") {
+		t.Errorf("redirect page = %s", rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "shortlink_app") || strings.Contains(rec.Body.String(), "password") {
 		t.Errorf("redirect leaks the error: %s", rec.Body.String())

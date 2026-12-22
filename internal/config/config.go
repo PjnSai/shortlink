@@ -62,6 +62,27 @@ func MigrateDatabaseURL() (string, error) {
 	return migrateURL(os.Getenv)
 }
 
+// LoadForCommands reads only what the invite commands need, so they work
+// without the server's keys or Redis. They connect as the app role.
+func LoadForCommands() (Config, error) {
+	return loadForCommands(os.Getenv)
+}
+
+func loadForCommands(getenv func(string) string) (Config, error) {
+	cfg := Config{
+		Env:         valueOr(getenv("SHORTLINK_ENV"), EnvLocal),
+		DatabaseURL: getenv("DATABASE_URL"),
+	}
+	if err := errors.Join(checkEnv(cfg.Env), checkDatabaseURL("DATABASE_URL", cfg.DatabaseURL, cfg.Env)); err != nil {
+		return Config{}, err
+	}
+	var err error
+	if cfg.Limits, err = readLimits(getenv, cfg.Env); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
 func load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Env:             valueOr(getenv("SHORTLINK_ENV"), EnvLocal),
@@ -105,16 +126,23 @@ func load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 
+	if cfg.Limits, err = readLimits(getenv, cfg.Env); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func readLimits(getenv func(string) string, env string) (Limits, error) {
 	path := valueOr(getenv("LIMITS_FILE"), "config/limits.yaml")
 	data, err := os.ReadFile(path) //nolint:gosec // path comes from the operator's own LIMITS_FILE setting
 	if err != nil {
-		return Config{}, fmt.Errorf("reading limits file: %w", err)
+		return Limits{}, fmt.Errorf("reading limits file: %w", err)
 	}
-	cfg.Limits, err = parseLimits(data, cfg.Env)
+	l, err := parseLimits(data, env)
 	if err != nil {
-		return Config{}, fmt.Errorf("limits file %s: %w", path, err)
+		return Limits{}, fmt.Errorf("limits file %s: %w", path, err)
 	}
-	return cfg, nil
+	return l, nil
 }
 
 func migrateURL(getenv func(string) string) (string, error) {

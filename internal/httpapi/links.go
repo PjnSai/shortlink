@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PjnSai/shortlink/internal/codegen"
+	"github.com/PjnSai/shortlink/internal/invites"
 	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/store"
 	"github.com/PjnSai/shortlink/internal/validate"
@@ -23,6 +25,8 @@ import (
 // (status, code, expiry). Unknown fields are refused, not ignored.
 type createRequest struct {
 	URL string `json:"url"`
+	// InviteCode is ignored unless invite-only mode is on.
+	InviteCode string `json:"invite_code"`
 }
 
 type createResponse struct {
@@ -36,6 +40,11 @@ func handleCreate(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createRequest
 		if !decodeJSON(w, r, &req) {
+			return
+		}
+
+		inviteHash, ok := checkInvite(w, r, d, req.InviteCode)
+		if !ok {
 			return
 		}
 
@@ -59,6 +68,10 @@ func handleCreate(d Deps) http.HandlerFunc {
 		}
 		if blocked {
 			writeError(w, http.StatusBadRequest, validate.CodeNotAllowed, "Links to this domain can't be shortened.")
+			return
+		}
+
+		if !keyConfirmed(w, r, d) {
 			return
 		}
 
@@ -90,8 +103,12 @@ func handleCreate(d Deps) http.HandlerFunc {
 			ManageTokenHash: tokenHash,
 			ExpiresAt:       expires,
 			CreatorIPHash:   limits.CreatorHash(d.CreatorKey, client),
+			InviteHash:      inviteHash,
 		}, store.Caps{Day: utcDay(now), Daily: d.Caps.Daily, Stored: d.Caps.Stored})
 		switch {
+		case errors.Is(err, store.ErrInviteInvalid):
+			refuseInvite(w, d)
+			return
 		case errors.Is(err, store.ErrDailyCap):
 			d.countRefused("daily_cap")
 			tomorrow := utcDay(now).AddDate(0, 0, 1)
@@ -124,6 +141,46 @@ func handleCreate(d Deps) http.HandlerFunc {
 			ExpiresAt: link.ExpiresAt,
 		})
 	}
+}
+
+// keyConfirmed refuses to create links with a key that's wrong, or that
+// can't be checked yet.
+func keyConfirmed(w http.ResponseWriter, r *http.Request, d Deps) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), d.KeyWait)
+	defer cancel()
+	if err := d.Key.Confirm(ctx); err != nil {
+		d.countRefused("key_check")
+		d.Logger.Error("creating link: key not confirmed", "err", err)
+		writeUnavailable(w)
+		return false
+	}
+	return true
+}
+
+// checkInvite returns the hash to use up along with the insert, or nil when
+// no invite is needed. If the mode can't be read, nothing is created.
+func checkInvite(w http.ResponseWriter, r *http.Request, d Deps, typed string) (hash []byte, ok bool) {
+	required, err := d.Invites.Required(r.Context())
+	if err != nil {
+		d.Logger.Error("reading invite mode", "err", err)
+		writeUnavailable(w)
+		return nil, false
+	}
+	if !required {
+		return nil, true
+	}
+	hash, ok = invites.Hash(typed)
+	if !ok {
+		refuseInvite(w, d)
+	}
+	return hash, ok
+}
+
+// refuseInvite gives one answer for a code that's missing, wrong, expired,
+// revoked or used up, so replies can't be used to look for real codes.
+func refuseInvite(w http.ResponseWriter, d Deps) {
+	d.countRefused("invite")
+	writeError(w, http.StatusForbidden, "invite_required", "A valid invite code is needed to create links.")
 }
 
 // storageFullRetry is a guess in seconds: room comes back as the cleanup job,
@@ -159,6 +216,9 @@ func insertWithFreshCode(r *http.Request, d Deps, l store.NewLink, c store.Caps)
 		if err != nil {
 			return store.Link{}, err
 		}
+		if d.Issued != nil {
+			d.Issued.Saw(id)
+		}
 		code, err := d.Codes.Code(id)
 		if errors.Is(err, codegen.ErrReserved) {
 			continue
@@ -186,8 +246,12 @@ func newManageToken() (token string, hash []byte, err error) {
 		return "", nil, err
 	}
 	token = base64.RawURLEncoding.EncodeToString(b)
+	return token, hashToken(token), nil
+}
+
+func hashToken(token string) []byte {
 	sum := sha256.Sum256([]byte(token))
-	return token, sum[:], nil
+	return sum[:]
 }
 
 // decodeJSON reads exactly one JSON object into dst. It writes the error
@@ -227,7 +291,7 @@ func handleRedirect(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		code := r.PathValue("code")
 		// Anything that can't be a code is answered without a database query.
-		if !codegen.Valid(code) {
+		if !d.possibleCode(code) {
 			writePage(d, w, http.StatusNotFound, web.NotFound)
 			return
 		}
@@ -238,7 +302,8 @@ func handleRedirect(d Deps) http.HandlerFunc {
 			writePage(d, w, http.StatusNotFound, web.NotFound)
 		case err != nil:
 			d.Logger.Error("looking up link", "err", err)
-			writePage(d, w, http.StatusInternalServerError, web.ServerError)
+			w.Header().Set("Retry-After", unavailableRetry)
+			writePage(d, w, http.StatusServiceUnavailable, web.Unavailable)
 		case link.Status != store.StatusActive:
 			writePage(d, w, http.StatusGone, web.Disabled)
 		case link.ExpiresAt != nil && !d.Now().Before(*link.ExpiresAt):
@@ -255,6 +320,21 @@ func handleRedirect(d Deps) http.HandlerFunc {
 			}
 		}
 	}
+}
+
+// possibleCode is false for anything that can't be a stored link's code:
+// the wrong shape, or never given out.
+func (d Deps) possibleCode(code string) bool {
+	if !codegen.Valid(code) {
+		return false
+	}
+	if d.Issued != nil && !d.Issued.Possible(code) {
+		if d.Counters != nil {
+			d.Counters.NeverIssuedCode()
+		}
+		return false
+	}
+	return true
 }
 
 func writePage(d Deps, w http.ResponseWriter, status int, p web.Page) {

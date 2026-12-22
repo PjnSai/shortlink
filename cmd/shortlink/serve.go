@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/PjnSai/shortlink/internal/cache"
 	"github.com/PjnSai/shortlink/internal/cleanup"
@@ -12,6 +13,7 @@ import (
 	"github.com/PjnSai/shortlink/internal/codegen"
 	"github.com/PjnSai/shortlink/internal/config"
 	"github.com/PjnSai/shortlink/internal/httpapi"
+	"github.com/PjnSai/shortlink/internal/invites"
 	"github.com/PjnSai/shortlink/internal/limits"
 	"github.com/PjnSai/shortlink/internal/metrics"
 	"github.com/PjnSai/shortlink/internal/store"
@@ -57,13 +59,23 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	links := store.NewLinks(pool)
 	links.OnLookup = m.DBLinkLookups.Inc
 	var lookup httpapi.LinkLookup = links
+	var deleter httpapi.LinkDeleter = links
 	if cfg.CacheEnabled {
-		rdb, err := cache.NewRedisClient(cfg.RedisURL)
+		rdb, err := cache.NewRedisClient(cfg.RedisURL, cfg.Limits.Cache)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rdb.Close() }()
-		lookup = cache.New(links, rdb, cfg.Limits.Cache, logger, m)
+		c := cache.New(links, rdb, cfg.Limits.Cache, logger, m)
+		lookup, deleter = c, c
+		// Runs before Redis is closed above.
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), cfg.Limits.Server.ShutdownTimeout)
+			defer cancel()
+			if err := c.Close(closeCtx); err != nil {
+				logger.Error("stopping the cache", "err", err)
+			}
+		}()
 	} else {
 		logger.Warn("cache is off, every redirect reads the database")
 	}
@@ -98,6 +110,23 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		<-cleanupDone
 	}()
 
+	settings := store.NewSettings(pool)
+	keys := codegen.NewKeyCheck(codes, settings, links, cfg.Limits.Links.KeyCheckTimeout)
+	issued := codegen.NewIssued(codes, cfg.Limits.Links.NeverIssuedMargin)
+	issuedCtx, stopIssued := context.WithCancel(context.Background())
+	issuedDone := make(chan struct{})
+	go func() {
+		startIssuedCheck(issuedCtx, keys, links, issued, cfg.Limits.Links.NeverIssuedRetry, logger)
+		close(issuedDone)
+	}()
+	defer func() {
+		stopIssued()
+		<-issuedDone
+	}()
+
+	// Invite-only unless told otherwise in production, open locally.
+	inviteMode := invites.NewMode(settings, production, cfg.Limits.Invites.ModeCache, cfg.Limits.Invites.ModeTimeout)
+
 	rl := cfg.Limits.Rate
 	server := cfg.Limits.Server
 	srv := &http.Server{
@@ -107,12 +136,20 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			DB:             pool,
 			Links:          links,
 			Lookup:         lookup,
+			Deleter:        deleter,
+			Invites:        inviteMode,
+			Key:            keys,
+			KeyWait:        cfg.Limits.Links.KeyCheckWait,
+			Issued:         issued,
 			Clicks:         counter,
 			Metrics:        metricsPage,
 			Counters:       m,
 			TrustProxyHops: cfg.TrustProxyHops,
 			CreateLimit:    limits.NewLimiter(rl.Create.Burst, rl.Create.Every, rl.IdleAfter, rl.MaxClients),
 			RedirectLimit:  limits.NewLimiter(rl.Redirect.Burst, rl.Redirect.Every, rl.IdleAfter, rl.MaxClients),
+			ManageLimit:    limits.NewLimiter(rl.Manage.Burst, rl.Manage.Every, rl.IdleAfter, rl.MaxClients),
+			StatsDays:      cfg.Limits.Manage.StatsDays,
+			TopReferrers:   cfg.Limits.Manage.TopReferrers,
 			CreatorKey:     cfg.IPHashKey,
 			Caps: httpapi.LinkCaps{
 				Daily:       cfg.Limits.Links.DailyCap,
@@ -155,4 +192,47 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), server.ShutdownTimeout)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+type keyChecker interface {
+	Confirm(ctx context.Context) error
+	Mixed() bool
+}
+
+type idSource interface {
+	HighestID(ctx context.Context) (int64, error)
+}
+
+// startIssuedCheck confirms the key and then switches on the never-issued
+// check. Until then, and if any stored link was made with another key, every
+// code is looked up, so old links keep working.
+func startIssuedCheck(ctx context.Context, keys keyChecker, ids idSource, issued *codegen.Issued, retry time.Duration, logger *slog.Logger) {
+	for {
+		err := keys.Confirm(ctx)
+		if errors.Is(err, codegen.ErrKeyMismatch) {
+			logger.Error("CODEGEN_KEY is not the key existing links were made with, so no new links can be made: put the right key back and restart")
+			return
+		}
+		if err == nil && keys.Mixed() {
+			logger.Warn("some older links were made with another CODEGEN_KEY, so codes that were never given out are looked up too")
+			return
+		}
+		var highest int64
+		if err == nil {
+			highest, err = ids.HighestID(ctx)
+		}
+		if err == nil {
+			issued.Start(highest)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		logger.Warn("key and never-issued checks not finished yet", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retry):
+		}
+	}
 }

@@ -24,6 +24,28 @@ type LinkStore interface {
 	Insert(ctx context.Context, l store.NewLink, c store.Caps) (store.Link, error)
 	ByCode(ctx context.Context, code string) (store.Link, error)
 	IsBlocked(ctx context.Context, domains []string) (bool, error)
+	ByToken(ctx context.Context, code string, tokenHash []byte) (store.Link, error)
+	Stats(ctx context.Context, linkID int64, from time.Time, topReferrers int) (store.Stats, error)
+	RotateToken(ctx context.Context, code string, oldHash, newHash []byte) error
+	LinkDeleter
+}
+
+// LinkDeleter deletes a link for whoever holds its manage token. In
+// production it's the cache, which clears its copies too.
+type LinkDeleter interface {
+	Delete(ctx context.Context, code string, tokenHash []byte) error
+}
+
+// InviteMode says whether creating a link needs an invite code.
+// invites.Mode implements it.
+type InviteMode interface {
+	Required(ctx context.Context) (bool, error)
+}
+
+// KeyChecker confirms CODEGEN_KEY is the key stored codes were made with.
+// codegen.KeyCheck implements it.
+type KeyChecker interface {
+	Confirm(ctx context.Context) error
 }
 
 // ClickRecorder counts a redirect without blocking it.
@@ -40,6 +62,7 @@ type RateLimiter interface {
 type Counters interface {
 	RateLimit(route string)
 	CreateRefused(reason string)
+	NeverIssuedCode()
 }
 
 // LinkCaps are the site-wide limits on creating links.
@@ -62,6 +85,18 @@ type Deps struct {
 	Links  LinkStore
 	// Lookup is used by redirects. Left nil, redirects read Links directly.
 	Lookup LinkLookup
+	// Deleter is used by the manage route. Left nil, links are deleted from
+	// Links directly, which is only right without a cache.
+	Deleter LinkDeleter
+	// Invites is required, so a missing setting can't leave creating open.
+	Invites InviteMode
+	// Key is required. No link is created until it confirms the key.
+	Key KeyChecker
+	// KeyWait is how long a create waits for that.
+	KeyWait time.Duration
+	// Issued refuses codes that were never given out. Left nil, every
+	// well-formed code is looked up.
+	Issued *codegen.Issued
 	// Clicks counts redirects. Left nil, nothing is counted.
 	Clicks ClickRecorder
 	// Metrics serves /metrics. It's never routed in production until the
@@ -71,10 +106,14 @@ type Deps struct {
 	Counters Counters
 	// TrustProxyHops is how many proxies in front add to X-Forwarded-For.
 	TrustProxyHops int
-	// CreateLimit and RedirectLimit are required: NewRouter refuses to
-	// build a router without them rather than run unlimited.
+	// The limiters are required: NewRouter refuses to build a router
+	// without them rather than run unlimited.
 	CreateLimit   RateLimiter
 	RedirectLimit RateLimiter
+	ManageLimit   RateLimiter
+	// StatsDays and TopReferrers bound what the manage route returns.
+	StatsDays    int
+	TopReferrers int
 	// CreatorKey keys the creator IP hash. Required.
 	CreatorKey     []byte
 	Caps           LinkCaps
@@ -90,8 +129,14 @@ type Deps struct {
 }
 
 func NewRouter(d Deps) http.Handler {
-	if d.CreateLimit == nil || d.RedirectLimit == nil || len(d.CreatorKey) == 0 || d.Caps.Daily < 1 || d.Caps.Stored < 1 {
-		panic("httpapi: rate limits, caps and the creator key are required")
+	if d.CreateLimit == nil || d.RedirectLimit == nil || d.ManageLimit == nil {
+		panic("httpapi: rate limits are required")
+	}
+	if len(d.CreatorKey) == 0 || d.Caps.Daily < 1 || d.Caps.Stored < 1 || d.Invites == nil || d.StatsDays < 1 || d.TopReferrers < 1 {
+		panic("httpapi: caps, the creator key, invite mode and stats limits are required")
+	}
+	if d.Key == nil || d.KeyWait <= 0 {
+		panic("httpapi: the key check is required")
 	}
 	if d.Now == nil {
 		d.Now = time.Now
@@ -99,11 +144,20 @@ func NewRouter(d Deps) http.Handler {
 	if d.Lookup == nil {
 		d.Lookup = d.Links
 	}
+	if d.Deleter == nil {
+		d.Deleter = d.Links
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealth)
 	mux.Handle("GET /readyz", handleReady(d.Logger, d.DB, d.ReadyTimeout))
 	mux.Handle("POST /api/v1/links", rateLimited(d, "create", d.CreateLimit, tooManyJSON, handleCreate(d)))
+	mux.Handle("GET /api/v1/manage/{code}", rateLimited(d, "manage", d.ManageLimit, tooManyJSON, handleManage(d)))
+	mux.Handle("DELETE /api/v1/manage/{code}", rateLimited(d, "manage", d.ManageLimit, tooManyJSON, handleDelete(d)))
+	mux.Handle("POST /api/v1/manage/{code}/rotate", rateLimited(d, "manage", d.ManageLimit, tooManyJSON, handleRotate(d)))
+	// Reads the database at most once per mode_cache, but shares the redirect
+	// limit so it can't be hammered either.
+	mux.Handle("GET /api/v1/config", rateLimited(d, "config", d.RedirectLimit, tooManyJSON, handleConfig(d)))
 	if d.Metrics != nil && !d.Production {
 		mux.Handle("GET /metrics", d.Metrics)
 	}
@@ -162,3 +216,12 @@ type errorBody struct {
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, errorBody{Error: code, Message: message})
 }
+
+// writeUnavailable is for a dependency being down, which usually passes.
+func writeUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", unavailableRetry)
+	writeError(w, http.StatusServiceUnavailable, "unavailable", "This isn't available right now. Please try again shortly.")
+}
+
+// unavailableRetry is a guess in seconds.
+const unavailableRetry = "30"

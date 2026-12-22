@@ -25,6 +25,11 @@ type fakeSource struct {
 	lookups   int
 	lookupErr error
 	statusErr error
+	deletes   int
+	deleteErr error
+	// duringDelete runs just before the row goes, like a visitor arriving
+	// in the middle of a delete.
+	duringDelete func()
 }
 
 func newFakeSource(codes ...string) *fakeSource {
@@ -64,6 +69,20 @@ func (f *fakeSource) SetStatus(_ context.Context, code, status string) error {
 	return nil
 }
 
+func (f *fakeSource) Delete(_ context.Context, code string, _ []byte) error {
+	if f.duringDelete != nil {
+		f.duringDelete()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletes++
+	if _, ok := f.links[code]; !ok {
+		return store.ErrNotFound
+	}
+	delete(f.links, code)
+	return f.deleteErr
+}
+
 func (f *fakeSource) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -77,6 +96,12 @@ func testLimits() config.CacheLimits {
 		NotFoundTTL:     time.Minute,
 		RedisTTL:        time.Hour,
 		RedisTimeout:    200 * time.Millisecond,
+		RedisMaxConns:   10,
+		LookupTimeout:   5 * time.Second,
+		DeleteTimeout:   5 * time.Second,
+		ChangeMarker:    time.Minute,
+		ClearAgainAfter: 6 * time.Second,
+		ClearRetry:      time.Second,
 		BreakerFailures: 5,
 		BreakerCooldown: time.Minute,
 	}
@@ -294,7 +319,7 @@ func startRedis(t *testing.T) (*redis.Client, *tcredis.RedisContainer) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rdb, err := NewRedisClient(url)
+	rdb, err := NewRedisClient(url, testLimits())
 	if err != nil {
 		t.Fatal(err)
 	}

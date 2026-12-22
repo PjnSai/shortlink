@@ -27,6 +27,18 @@ defaults:
     daily_cap: 10000
     stored_cap: 100000
     expire_after: 0s
+    never_issued_margin: 10000
+    never_issued_retry: 1m
+    key_check_timeout: 30s
+    key_check_wait: 5s
+  manage:
+    stats_days: 30
+    top_referrers: 10
+  invites:
+    default_uses: 20
+    expire_after: 720h
+    mode_cache: 10s
+    mode_timeout: 2s
   database:
     max_conns: 10
     max_conn_idle_time: 1m
@@ -37,6 +49,12 @@ defaults:
     not_found_ttl: 60s
     redis_ttl: 24h
     redis_timeout: 50ms
+    redis_max_conns: 10
+    lookup_timeout: 5s
+    delete_timeout: 5s
+    change_marker: 60s
+    clear_again_after: 6s
+    clear_retry: 10s
     breaker_failures: 5
     breaker_cooldown: 30s
   clicks:
@@ -56,6 +74,9 @@ defaults:
     redirect:
       burst: 120
       every: 100ms
+    manage:
+      burst: 11
+      every: 1s
     idle_after: 10m
     max_clients: 1000
   cleanup:
@@ -197,6 +218,15 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"url length over the database limit", strings.Replace(validLimits, "max_url_length: 2048", "max_url_length: 4096", 1), "links.max_url_length"},
 		{"no create attempts", strings.Replace(validLimits, "create_attempts: 5", "create_attempts: 0", 1), "links.create_attempts"},
 		{"empty memory cache", strings.Replace(validLimits, "l1_entries: 100", "l1_entries: 0", 1), "cache.l1_entries"},
+		{"no redis connections", strings.Replace(validLimits, "redis_max_conns: 10", "redis_max_conns: 0", 1), "cache.redis_max_conns"},
+		{"no lookup timeout", strings.Replace(validLimits, "lookup_timeout: 5s", "lookup_timeout: 0s", 1), "cache.lookup_timeout"},
+		{"no delete timeout", strings.Replace(validLimits, "delete_timeout: 5s", "delete_timeout: 0s", 1), "cache.delete_timeout"},
+		{"change marker too short", strings.Replace(validLimits, "change_marker: 60s", "change_marker: 19s", 1), "cache.change_marker"},
+		{"clears again too soon", strings.Replace(validLimits, "clear_again_after: 6s", "clear_again_after: 5050ms", 1), "cache.clear_again_after must be longer"},
+		{"clears again after shutdown", strings.Replace(validLimits, "clear_again_after: 6s", "clear_again_after: 1m", 1), "cache.clear_again_after must be shorter"},
+		{"no clear retry", strings.Replace(validLimits, "clear_retry: 10s", "clear_retry: 0s", 1), "cache.clear_retry"},
+		{"no key check timeout", strings.Replace(validLimits, "key_check_timeout: 30s", "key_check_timeout: 0s", 1), "links.key_check_timeout"},
+		{"key check wait too long", strings.Replace(validLimits, "key_check_wait: 5s", "key_check_wait: 10s", 1), "links.key_check_wait"},
 		{"no redis timeout", strings.Replace(validLimits, "redis_timeout: 50ms", "redis_timeout: 0s", 1), "cache.redis_timeout"},
 		{"breaker that never opens", strings.Replace(validLimits, "breaker_failures: 5", "breaker_failures: 0", 1), "cache.breaker_failures"},
 		{"no click buffer", strings.Replace(validLimits, "buffer: 100", "buffer: 0", 1), "clicks.buffer"},
@@ -219,6 +249,15 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"no hash retention", strings.Replace(validLimits, "creator_hash_retention: 720h", "creator_hash_retention: 0s", 1), "cleanup.creator_hash_retention"},
 		{"missing rate limits", validLimits[:strings.Index(validLimits, "  rate_limits:")] + validLimits[strings.Index(validLimits, "  cleanup:"):], "rate_limits.create.burst"},
 		{"missing cleanup", validLimits[:strings.Index(validLimits, "  cleanup:")] + validLimits[strings.Index(validLimits, "production:"):], "cleanup.interval"},
+		{"no never-issued margin", strings.Replace(validLimits, "never_issued_margin: 10000", "never_issued_margin: 0", 1), "links.never_issued_margin"},
+		{"no never-issued retry", strings.Replace(validLimits, "never_issued_retry: 1m", "never_issued_retry: 0s", 1), "links.never_issued_retry"},
+		{"no stats days", strings.Replace(validLimits, "stats_days: 30", "stats_days: 0", 1), "manage.stats_days"},
+		{"no top referrers", strings.Replace(validLimits, "top_referrers: 10", "top_referrers: 0", 1), "manage.top_referrers"},
+		{"no invite uses", strings.Replace(validLimits, "default_uses: 20", "default_uses: 0", 1), "invites.default_uses"},
+		{"invites that never expire", strings.Replace(validLimits, "expire_after: 720h", "expire_after: 0s", 1), "invites.expire_after"},
+		{"no invite mode cache", strings.Replace(validLimits, "mode_cache: 10s", "mode_cache: 0s", 1), "invites.mode_cache"},
+		{"no invite mode timeout", strings.Replace(validLimits, "mode_timeout: 2s", "mode_timeout: 0s", 1), "invites.mode_timeout"},
+		{"no manage burst", strings.Replace(validLimits, "burst: 11", "burst: 0", 1), "rate_limits.manage.burst"},
 		{"missing cache section", validLimits[:strings.Index(validLimits, "  cache:")] + validLimits[strings.Index(validLimits, "production:"):], "cache.l1_entries"},
 	}
 	for _, tt := range tests {
@@ -669,5 +708,46 @@ func TestTrustProxyHops(t *testing.T) {
 func TestProxyHopLimitsMatch(t *testing.T) {
 	if MaxProxyHops != limits.MaxProxyHops {
 		t.Errorf("config.MaxProxyHops = %d, limits.MaxProxyHops = %d", MaxProxyHops, limits.MaxProxyHops)
+	}
+}
+
+func TestShippedManageAndInviteLimits(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config", "limits.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for env, manage := range map[string]Bucket{
+		EnvLocal:      {Burst: 10, Every: time.Second},
+		EnvProduction: {Burst: 5, Every: 3 * time.Second},
+	} {
+		l, err := parseLimits(data, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Rate.Manage != manage {
+			t.Errorf("%s: manage bucket = %+v, want %+v", env, l.Rate.Manage, manage)
+		}
+		if l.Links.NeverIssuedMargin != 10000 || l.Invites.ModeCache != 10*time.Second || l.Invites.DefaultUses != 20 || l.Invites.ExpireAfter != 720*time.Hour {
+			t.Errorf("%s: %+v %+v", env, l.Links, l.Invites)
+		}
+	}
+}
+
+func TestCommandsOnlyNeedTheDatabase(t *testing.T) {
+	vars := map[string]string{"DATABASE_URL": "postgres://u:p@host/db", "LIMITS_FILE": writeLimits(t, validLimits)}
+	getenv := func(key string) string { return vars[key] }
+	cfg, err := loadForCommands(getenv)
+	if err != nil || cfg.DatabaseURL != vars["DATABASE_URL"] || cfg.Limits.Invites.DefaultUses != 20 {
+		t.Fatalf("got %+v, %v", cfg.Limits.Invites, err)
+	}
+
+	// The TLS rule still applies when pointed at the live database.
+	vars["SHORTLINK_ENV"] = EnvProduction
+	if _, err := loadForCommands(getenv); err == nil || !strings.Contains(err.Error(), "sslmode=require") {
+		t.Errorf("production without TLS: error = %v", err)
+	}
+	delete(vars, "DATABASE_URL")
+	if _, err := loadForCommands(getenv); err == nil || !strings.Contains(err.Error(), "DATABASE_URL is required") {
+		t.Errorf("no database URL: error = %v", err)
 	}
 }
