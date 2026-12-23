@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,25 @@ defaults:
     expire_after: 720h
     mode_cache: 10s
     mode_timeout: 2s
+  admin:
+    session_idle: 30m
+    session_max: 8h
+    session_touch: 1m
+    argon2_memory_kib: 19456
+    argon2_passes: 2
+    argon2_lanes: 1
+    max_password_checks: 2
+    save_timeout: 5s
+    wait_steps:
+      - {wrong: 5, wait: 15m}
+      - {wrong: 1, wait: 25h}
+    block_after: 50
+    block_for: 721h
+    close_after_codes: 51
+    visitor_retention: 169h
+    max_visitors: 9999
+    wait_entries_per_day: 200
+    audit_page_size: 100
   database:
     max_conns: 10
     max_conn_idle_time: 1m
@@ -77,6 +97,9 @@ defaults:
     manage:
       burst: 11
       every: 1s
+    admin:
+      burst: 21
+      every: 1s
     idle_after: 10m
     max_clients: 1000
   cleanup:
@@ -86,6 +109,7 @@ defaults:
     expired_grace: 168h
     creator_hash_retention: 720h
     counter_retention: 720h
+    invite_label_retention: 2160h
 production:
   server:
     write_timeout: 20s
@@ -104,9 +128,10 @@ production:
 const (
 	testCodegenKey = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 	testIPHashKey  = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+	testAdminHex   = "101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
 )
 
-// fakeEnv adds a valid CODEGEN_KEY, IP_HASH_KEY and REDIS_URL, and
+// fakeEnv adds a valid CODEGEN_KEY, IP_HASH_KEY, ADMIN_KEY and REDIS_URL, and
 // TRUST_PROXY_HOPS=1, unless the test sets them.
 func fakeEnv(vars map[string]string) func(string) string {
 	return func(key string) string {
@@ -118,6 +143,8 @@ func fakeEnv(vars map[string]string) func(string) string {
 			return testCodegenKey
 		case "IP_HASH_KEY":
 			return testIPHashKey
+		case "ADMIN_KEY":
+			return testAdminHex
 		case "TRUST_PROXY_HOPS":
 			return "1"
 		case "REDIS_URL":
@@ -258,6 +285,27 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"no invite mode cache", strings.Replace(validLimits, "mode_cache: 10s", "mode_cache: 0s", 1), "invites.mode_cache"},
 		{"no invite mode timeout", strings.Replace(validLimits, "mode_timeout: 2s", "mode_timeout: 0s", 1), "invites.mode_timeout"},
 		{"no manage burst", strings.Replace(validLimits, "burst: 11", "burst: 0", 1), "rate_limits.manage.burst"},
+		{"invites that last too long", strings.Replace(validLimits, "expire_after: 720h", "expire_after: 8761h", 1), "invites.expire_after can be at most"},
+		{"no admin burst", strings.Replace(validLimits, "burst: 21", "burst: 0", 1), "rate_limits.admin.burst"},
+		{"no label retention", strings.Replace(validLimits, "invite_label_retention: 2160h", "invite_label_retention: 0s", 1), "cleanup.invite_label_retention"},
+		{"no session touch", strings.Replace(validLimits, "session_touch: 1m", "session_touch: 0s", 1), "admin.session_touch"},
+		{"idle time shorter than touch", strings.Replace(validLimits, "session_idle: 30m", "session_idle: 30s", 1), "admin.session_idle"},
+		{"session shorter than idle time", strings.Replace(validLimits, "session_max: 8h", "session_max: 20m", 1), "admin.session_max"},
+		{"weak argon2 memory", strings.Replace(validLimits, "argon2_memory_kib: 19456", "argon2_memory_kib: 19455", 1), "admin.argon2_memory_kib"},
+		{"weak argon2 passes", strings.Replace(validLimits, "argon2_passes: 2", "argon2_passes: 1", 1), "admin.argon2_passes"},
+		{"no argon2 lanes", strings.Replace(validLimits, "argon2_lanes: 1", "argon2_lanes: 0", 1), "admin.argon2_lanes"},
+		{"no password checks", strings.Replace(validLimits, "max_password_checks: 2", "max_password_checks: 0", 1), "admin.max_password_checks"},
+		{"no save timeout", strings.Replace(validLimits, "save_timeout: 5s", "save_timeout: 0s", 1), "admin.save_timeout"},
+		{"empty wait step", strings.Replace(validLimits, "{wrong: 5, wait: 15m}", "{wrong: 0, wait: 15m}", 1), "admin.wait_steps need"},
+		{"waits that get shorter", strings.Replace(validLimits, "{wrong: 5, wait: 15m}", "{wrong: 5, wait: 26h}", 1), "admin.wait_steps can't get shorter"},
+		{"no wait steps", strings.Replace(validLimits, "    wait_steps:\n      - {wrong: 5, wait: 15m}\n      - {wrong: 1, wait: 25h}\n", "", 1), "admin.wait_steps must have"},
+		{"never blocks", strings.Replace(validLimits, "block_after: 50", "block_after: 0", 1), "admin.block_after"},
+		{"block shorter than a wait", strings.Replace(validLimits, "block_for: 721h", "block_for: 24h", 1), "admin.block_for"},
+		{"never closes", strings.Replace(validLimits, "close_after_codes: 51", "close_after_codes: 0", 1), "admin.close_after_codes"},
+		{"waits forgotten before they end", strings.Replace(validLimits, "visitor_retention: 169h", "visitor_retention: 25h", 1), "admin.visitor_retention"},
+		{"no visitors kept", strings.Replace(validLimits, "max_visitors: 9999", "max_visitors: 0", 1), "admin.max_visitors"},
+		{"no wait entries", strings.Replace(validLimits, "wait_entries_per_day: 200", "wait_entries_per_day: 0", 1), "admin.wait_entries_per_day"},
+		{"audit pages too big", strings.Replace(validLimits, "audit_page_size: 100", "audit_page_size: 101", 1), "admin.audit_page_size"},
 		{"missing cache section", validLimits[:strings.Index(validLimits, "  cache:")] + validLimits[strings.Index(validLimits, "production:"):], "cache.l1_entries"},
 	}
 	for _, tt := range tests {
@@ -749,5 +797,85 @@ func TestCommandsOnlyNeedTheDatabase(t *testing.T) {
 	delete(vars, "DATABASE_URL")
 	if _, err := loadForCommands(getenv); err == nil || !strings.Contains(err.Error(), "DATABASE_URL is required") {
 		t.Errorf("no database URL: error = %v", err)
+	}
+}
+
+func TestAdminKeyRules(t *testing.T) {
+	tests := []struct {
+		name, key, wantErr string
+	}{
+		{"missing", "", "ADMIN_KEY is required"},
+		{"not hex", strings.Repeat("zz", 32), "ADMIN_KEY must be hex"},
+		{"too short", strings.Repeat("cd", 31), "ADMIN_KEY must be at least 64 hex characters"},
+		{"same as the codegen key", testCodegenKey, "must be different from CODEGEN_KEY"},
+		{"same as the IP hash key, in capitals", strings.ToUpper(testIPHashKey), "must be different from IP_HASH_KEY"},
+	}
+	loaders := map[string]func(func(string) string) (Config, error){"serve": load, "admin commands": loadForAdmin}
+	for name, loader := range loaders {
+		vars := map[string]string{
+			"DATABASE_URL":         "postgres://u:p@host/db",
+			"MIGRATE_DATABASE_URL": "postgres://owner:p@host/db",
+			"LIMITS_FILE":          writeLimits(t, validLimits),
+		}
+		cfg, err := loader(fakeEnv(vars))
+		if err != nil || len(cfg.AdminKey) != 32 || cfg.AdminKey[0] != 0x10 {
+			t.Errorf("%s: AdminKey = %x, %v", name, cfg.AdminKey, err)
+		}
+		for _, tt := range tests {
+			t.Run(name+", "+tt.name, func(t *testing.T) {
+				vars["ADMIN_KEY"] = tt.key
+				_, err := loader(fakeEnv(vars))
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want one mentioning %q", err, tt.wantErr)
+				}
+				if tt.key != "" && strings.Contains(err.Error(), tt.key) {
+					t.Errorf("error leaks the key: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestAdminCommandsUseTheOwnerRole(t *testing.T) {
+	vars := map[string]string{"DATABASE_URL": "postgres://app:p@host/db", "LIMITS_FILE": writeLimits(t, validLimits)}
+	if _, err := loadForAdmin(fakeEnv(vars)); err == nil || !strings.Contains(err.Error(), "MIGRATE_DATABASE_URL is required") {
+		t.Errorf("without the owner's URL: error = %v", err)
+	}
+	vars["MIGRATE_DATABASE_URL"] = "postgres://owner:p@host/db"
+	cfg, err := loadForAdmin(fakeEnv(vars))
+	if err != nil || cfg.DatabaseURL != vars["MIGRATE_DATABASE_URL"] {
+		t.Errorf("DatabaseURL = %q, %v", cfg.DatabaseURL, err)
+	}
+	vars["SHORTLINK_ENV"] = EnvProduction
+	if _, err := loadForAdmin(fakeEnv(vars)); err == nil || !strings.Contains(err.Error(), "sslmode=require") {
+		t.Errorf("production without TLS: error = %v", err)
+	}
+}
+
+func TestShippedAdminLimits(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config", "limits.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []WaitStep{
+		{5, 15 * time.Minute}, {3, 30 * time.Minute}, {3, time.Hour}, {3, 2 * time.Hour},
+		{2, 4 * time.Hour}, {1, 8 * time.Hour}, {1, 16 * time.Hour}, {1, 24 * time.Hour},
+	}
+	for _, env := range []string{EnvLocal, EnvProduction} {
+		l, err := parseLimits(data, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := l.Admin
+		if !slices.Equal(a.WaitSteps, want) || a.BlockAfter != 50 || a.BlockFor != 720*time.Hour || a.CloseAfterCodes != 50 {
+			t.Errorf("%s: waits = %+v, block %d for %v, close %d", env, a.WaitSteps, a.BlockAfter, a.BlockFor, a.CloseAfterCodes)
+		}
+		if a.SessionIdle != 30*time.Minute || a.SessionMax != 8*time.Hour || a.MaxPasswordChecks != 2 || a.WaitEntriesPerDay != 200 ||
+			a.VisitorRetention != 168*time.Hour || a.MaxVisitors != 10000 {
+			t.Errorf("%s: %+v", env, a)
+		}
+		if l.Cleanup.InviteLabelRetention != 90*24*time.Hour {
+			t.Errorf("%s: invite labels kept %v", env, l.Cleanup.InviteLabelRetention)
+		}
 	}
 }

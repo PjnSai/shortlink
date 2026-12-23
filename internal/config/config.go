@@ -24,6 +24,10 @@ const MinCodegenKeyBytes = 32
 // minimum for its key.
 const MinIPHashKeyBytes = 32
 
+// MinAdminKeyBytes is the shortest ADMIN_KEY: as long as the AES-256 key
+// made from it.
+const MinAdminKeyBytes = 32
+
 // MaxProxyHops matches limits.MaxProxyHops.
 const MaxProxyHops = 5
 
@@ -39,6 +43,8 @@ type Config struct {
 	// IPHashKey keys the creator IP hash. It must stay the same across
 	// restarts so the admin can match a creator's links.
 	IPHashKey []byte
+	// AdminKey protects the admin's 2FA secret and sessions.
+	AdminKey []byte
 	// TrustProxyHops is how many proxies in front of the server add to
 	// X-Forwarded-For. 0 means the connection address is the visitor.
 	TrustProxyHops int
@@ -57,7 +63,7 @@ func Load() (Config, error) {
 }
 
 // MigrateDatabaseURL returns the URL for the schema owner role. Only the
-// migrate command uses it; the server connects as the app role.
+// migrate and admin commands use it; the server connects as the app role.
 func MigrateDatabaseURL() (string, error) {
 	return migrateURL(os.Getenv)
 }
@@ -66,6 +72,41 @@ func MigrateDatabaseURL() (string, error) {
 // without the server's keys or Redis. They connect as the app role.
 func LoadForCommands() (Config, error) {
 	return loadForCommands(os.Getenv)
+}
+
+// LoadForAdmin reads what the admin commands need. DatabaseURL is the schema
+// owner's, since the app role can't change the password or the 2FA secret.
+func LoadForAdmin() (Config, error) {
+	return loadForAdmin(os.Getenv)
+}
+
+func loadForAdmin(getenv func(string) string) (Config, error) {
+	cfg := Config{Env: valueOr(getenv("SHORTLINK_ENV"), EnvLocal)}
+	var urlErr, keyErr, err error
+	cfg.DatabaseURL, urlErr = migrateURL(getenv)
+	cfg.AdminKey, keyErr = adminKey(getenv)
+	if err := errors.Join(urlErr, keyErr); err != nil {
+		return Config{}, err
+	}
+	if cfg.Limits, err = readLimits(getenv, cfg.Env); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// adminKey has to differ from the other keys, so one leaked key doesn't
+// weaken two controls.
+func adminKey(getenv func(string) string) ([]byte, error) {
+	key, err := parseKey("ADMIN_KEY", getenv("ADMIN_KEY"), MinAdminKeyBytes)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"CODEGEN_KEY", "IP_HASH_KEY"} {
+		if other, err := hex.DecodeString(getenv(name)); err == nil && bytes.Equal(key, other) {
+			return nil, fmt.Errorf("ADMIN_KEY must be different from %s", name)
+		}
+	}
+	return key, nil
 }
 
 func loadForCommands(getenv func(string) string) (Config, error) {
@@ -109,6 +150,9 @@ func load(getenv func(string) string) (Config, error) {
 	} else if cfg.CodegenKey != nil && bytes.Equal(cfg.IPHashKey, cfg.CodegenKey) {
 		// One leaked key shouldn't weaken two controls.
 		errs = append(errs, errors.New("IP_HASH_KEY must be different from CODEGEN_KEY"))
+	}
+	if cfg.AdminKey, err = adminKey(getenv); err != nil {
+		errs = append(errs, err)
 	}
 	if cfg.TrustProxyHops, err = parseProxyHops(getenv("TRUST_PROXY_HOPS"), cfg.Env); err != nil {
 		errs = append(errs, err)
