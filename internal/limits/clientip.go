@@ -95,3 +95,11 @@ func CreatorHash(key []byte, addr netip.Addr) []byte {
 	_, _ = mac.Write([]byte(Group(addr)))
 	return mac.Sum(nil)
 }
+
+// LoginHash is CreatorHash for the waits after failed admin logins. The label
+// keeps the two apart, so a stored login can't be matched to someone's links.
+func LoginHash(key []byte, addr netip.Addr) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte("admin login\x00" + Group(addr)))
+	return mac.Sum(nil)
+}
