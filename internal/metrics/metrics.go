@@ -31,6 +31,7 @@ type Metrics struct {
 	RateLimited        *prometheus.CounterVec
 	CreatesRefused     *prometheus.CounterVec
 	NeverIssued        prometheus.Counter
+	AdminLogins        *prometheus.CounterVec
 	CleanupRows        *prometheus.CounterVec
 	CleanupFailures    prometheus.Counter
 }
@@ -76,6 +77,10 @@ func New() *Metrics {
 			Name: "shortlink_never_issued_codes_total",
 			Help: "Requests for codes that were never given out, answered without a lookup.",
 		}),
+		AdminLogins: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "shortlink_admin_logins_total",
+			Help: "Admin login tries, by result.",
+		}, []string{"result"}),
 		CleanupRows: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "shortlink_cleanup_rows_total",
 			Help: "Rows removed or cleared by the cleanup job, by kind.",
@@ -95,6 +100,7 @@ func New() *Metrics {
 		m.RateLimited,
 		m.CreatesRefused,
 		m.NeverIssued,
+		m.AdminLogins,
 		m.CleanupRows,
 		m.CleanupFailures,
 		collectors.NewGoCollector(),
@@ -113,6 +119,7 @@ func (m *Metrics) ClickFlushFailed()           { m.ClickFlushFailures.Inc() }
 func (m *Metrics) RateLimit(route string)      { m.RateLimited.WithLabelValues(route).Inc() }
 func (m *Metrics) CreateRefused(reason string) { m.CreatesRefused.WithLabelValues(reason).Inc() }
 func (m *Metrics) NeverIssuedCode()            { m.NeverIssued.Inc() }
+func (m *Metrics) AdminLogin(result string)    { m.AdminLogins.WithLabelValues(result).Inc() }
 func (m *Metrics) Cleaned(kind string, n int64) {
 	m.CleanupRows.WithLabelValues(kind).Add(float64(n))
 }

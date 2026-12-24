@@ -132,6 +132,7 @@ func testDeps(logs io.Writer, links *fakeLinks) Deps {
 		CreateLimit:    limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
 		RedirectLimit:  limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
 		ManageLimit:    limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		Admin:          testAdminDeps(),
 		StatsDays:      30,
 		TopReferrers:   10,
 		Invites:        &fakeInviteMode{},

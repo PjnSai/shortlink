@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/PjnSai/shortlink/internal/auth"
 	"github.com/PjnSai/shortlink/internal/cache"
 	"github.com/PjnSai/shortlink/internal/cleanup"
 	"github.com/PjnSai/shortlink/internal/clicks"
@@ -39,6 +40,15 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 	bots, err := clicks.LoadPreviewBots(cfg.PreviewBotsFile)
+	if err != nil {
+		return err
+	}
+
+	adminKeys, err := auth.NewKeys(cfg.AdminKey)
+	if err != nil {
+		return err
+	}
+	noAccountHash, err := auth.HashPassword("", cfg.Limits.Admin)
 	if err != nil {
 		return err
 	}
@@ -97,12 +107,14 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		<-clicksDone
 	}()
 
+	admin := store.NewAdmin(pool, cfg.Limits.Admin)
+	stores := cleanupStores{links, store.NewInvites(pool), admin}
 	// Stopped by a deferred call too, so a run in progress ends before the
 	// pool is closed.
 	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
 	cleanupDone := make(chan struct{})
 	go func() {
-		cleanup.New(links, cfg.Limits.Cleanup, logger, m).Run(cleanupCtx)
+		cleanup.New(stores, cfg.Limits.Cleanup, logger, m).Run(cleanupCtx)
 		close(cleanupDone)
 	}()
 	defer func() {
@@ -148,9 +160,17 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			CreateLimit:    limits.NewLimiter(rl.Create.Burst, rl.Create.Every, rl.IdleAfter, rl.MaxClients),
 			RedirectLimit:  limits.NewLimiter(rl.Redirect.Burst, rl.Redirect.Every, rl.IdleAfter, rl.MaxClients),
 			ManageLimit:    limits.NewLimiter(rl.Manage.Burst, rl.Manage.Every, rl.IdleAfter, rl.MaxClients),
-			StatsDays:      cfg.Limits.Manage.StatsDays,
-			TopReferrers:   cfg.Limits.Manage.TopReferrers,
-			CreatorKey:     cfg.IPHashKey,
+			Admin: httpapi.AdminDeps{
+				Store:             admin,
+				Keys:              adminKeys,
+				Limit:             limits.NewLimiter(rl.Admin.Burst, rl.Admin.Every, rl.IdleAfter, rl.MaxClients),
+				NoAccountHash:     noAccountHash,
+				MaxPasswordChecks: cfg.Limits.Admin.MaxPasswordChecks,
+				SaveTimeout:       cfg.Limits.Admin.SaveTimeout,
+			},
+			StatsDays:    cfg.Limits.Manage.StatsDays,
+			TopReferrers: cfg.Limits.Manage.TopReferrers,
+			CreatorKey:   cfg.IPHashKey,
 			Caps: httpapi.LinkCaps{
 				Daily:       cfg.Limits.Links.DailyCap,
 				Stored:      cfg.Limits.Links.StoredCap,
@@ -192,6 +212,13 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), server.ShutdownTimeout)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// cleanupStores puts the stores the cleanup job uses together.
+type cleanupStores struct {
+	*store.Links
+	*store.Invites
+	*store.Admin
 }
 
 type keyChecker interface {
