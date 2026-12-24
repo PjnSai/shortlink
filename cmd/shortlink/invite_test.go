@@ -17,6 +17,7 @@ type fakeInvites struct {
 	created []store.NewInvite
 	list    []store.Invite
 	revoked []int64
+	cleared []int64
 	mode    []bool
 }
 
@@ -35,6 +36,14 @@ func (f *fakeInvites) Revoke(_ context.Context, id int64) error {
 	return nil
 }
 
+func (f *fakeInvites) ClearLabel(_ context.Context, id int64) error {
+	if id != 7 {
+		return store.ErrInviteNotFound
+	}
+	f.cleared = append(f.cleared, id)
+	return nil
+}
+
 func (f *fakeInvites) SetInviteMode(_ context.Context, on bool) error {
 	f.mode = append(f.mode, on)
 	return nil
@@ -49,6 +58,7 @@ func TestInviteCreate(t *testing.T) {
 		want store.NewInvite
 	}{
 		{"defaults", nil, store.NewInvite{MaxUses: 20, ExpiresIn: 720 * time.Hour}},
+		{"the longest allowed", []string{"--days", "365"}, store.NewInvite{MaxUses: 20, ExpiresIn: 8760 * time.Hour}},
 		{"everything set", []string{"--uses", "1", "--days", "7", "--label", "for Sam"}, store.NewInvite{MaxUses: 1, ExpiresIn: 168 * time.Hour, Label: "for Sam"}},
 	}
 	for _, tt := range tests {
@@ -77,10 +87,13 @@ func TestInviteCommandsRejectBadInput(t *testing.T) {
 		{"list", "extra"},
 		{"revoke"},
 		{"revoke", "ABCD-EFGH"},
+		{"clear-label"},
+		{"clear-label", "for Sam"},
 		{"create", "--uses", "0"},
 		{"create", "--uses", "many"},
 		{"create", "--days", "0"},
 		{"create", "--days", "-3"},
+		{"create", "--days", "366"},
 		{"create", "--days", "999999999"},
 		{"create", "--label", "for", "Sam"},
 		{"create", "--label", strings.Repeat("x", 101)},
@@ -90,7 +103,7 @@ func TestInviteCommandsRejectBadInput(t *testing.T) {
 		if err := invite(context.Background(), f, inviteLimits, args, &bytes.Buffer{}); err == nil {
 			t.Errorf("%q was accepted", args)
 		}
-		if len(f.created)+len(f.revoked) > 0 {
+		if len(f.created)+len(f.revoked)+len(f.cleared) > 0 {
 			t.Errorf("%q changed something", args)
 		}
 	}
@@ -112,6 +125,16 @@ func TestInviteListAndRevoke(t *testing.T) {
 	}
 	if err := invite(context.Background(), f, inviteLimits, []string{"revoke", "7"}, &out); err != nil || len(f.revoked) != 1 {
 		t.Errorf("revoke: %v, %v", f.revoked, err)
+	}
+}
+
+func TestInviteClearLabel(t *testing.T) {
+	f := &fakeInvites{}
+	if err := invite(context.Background(), f, inviteLimits, []string{"clear-label", "7"}, &bytes.Buffer{}); err != nil || len(f.cleared) != 1 || len(f.revoked) != 0 {
+		t.Errorf("cleared %v, revoked %v, %v", f.cleared, f.revoked, err)
+	}
+	if err := invite(context.Background(), f, inviteLimits, []string{"clear-label", "8"}, &bytes.Buffer{}); !errors.Is(err, store.ErrInviteNotFound) {
+		t.Errorf("unknown id: %v", err)
 	}
 }
 
