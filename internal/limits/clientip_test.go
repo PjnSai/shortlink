@@ -138,3 +138,17 @@ func TestCreatorHash(t *testing.T) {
 		t.Error("two addresses in one IPv6 /64 should hash the same")
 	}
 }
+
+func TestLoginHash(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	home := netip.MustParseAddr("2001:db8:1:2::1")
+	if !bytes.Equal(LoginHash(key, home), LoginHash(key, netip.MustParseAddr("2001:db8:1:2:ffff::9"))) {
+		t.Error("two addresses in one /64 gave different hashes")
+	}
+	if bytes.Equal(LoginHash(key, home), LoginHash(key, netip.MustParseAddr("2001:db8:1:3::1"))) {
+		t.Error("two visitors gave the same hash")
+	}
+	if bytes.Equal(LoginHash(key, home), CreatorHash(key, home)) {
+		t.Error("a failed login could be matched to the links the same person made")
+	}
+}

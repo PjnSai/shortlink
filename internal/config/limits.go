@@ -16,6 +16,7 @@ type Limits struct {
 	Links    LinkLimits     `yaml:"links"`
 	Manage   ManageLimits   `yaml:"manage"`
 	Invites  InviteLimits   `yaml:"invites"`
+	Admin    AdminLimits    `yaml:"admin"`
 	Database DatabaseLimits `yaml:"database"`
 	Cache    CacheLimits    `yaml:"cache"`
 	Clicks   ClickLimits    `yaml:"clicks"`
@@ -64,6 +65,44 @@ type InviteLimits struct {
 	ModeTimeout time.Duration `yaml:"mode_timeout"`
 }
 
+// MaxInviteLife is the longest an invite code can last.
+const MaxInviteLife = 365 * 24 * time.Hour
+
+// The smallest Argon2id settings OWASP recommends when using one lane.
+const (
+	MinArgon2MemoryKiB = 19456
+	MinArgon2Passes    = 2
+)
+
+// AdminLimits cover the admin's session, password hashing and what happens
+// after wrong logins.
+type AdminLimits struct {
+	SessionIdle  time.Duration `yaml:"session_idle"`
+	SessionMax   time.Duration `yaml:"session_max"`
+	SessionTouch time.Duration `yaml:"session_touch"`
+
+	Argon2MemoryKiB   uint32        `yaml:"argon2_memory_kib"`
+	Argon2Passes      uint32        `yaml:"argon2_passes"`
+	Argon2Lanes       uint8         `yaml:"argon2_lanes"`
+	MaxPasswordChecks int           `yaml:"max_password_checks"`
+	SaveTimeout       time.Duration `yaml:"save_timeout"`
+
+	WaitSteps         []WaitStep    `yaml:"wait_steps"`
+	BlockAfter        int           `yaml:"block_after"`
+	BlockFor          time.Duration `yaml:"block_for"`
+	CloseAfterCodes   int           `yaml:"close_after_codes"`
+	VisitorRetention  time.Duration `yaml:"visitor_retention"`
+	MaxVisitors       int           `yaml:"max_visitors"`
+	WaitEntriesPerDay int           `yaml:"wait_entries_per_day"`
+	AuditPageSize     int           `yaml:"audit_page_size"`
+}
+
+// WaitStep is a wait after Wrong more failures than the step before it.
+type WaitStep struct {
+	Wrong int           `yaml:"wrong"`
+	Wait  time.Duration `yaml:"wait"`
+}
+
 // Bucket is a token bucket: Burst requests at once, then one every Every.
 type Bucket struct {
 	Burst int           `yaml:"burst"`
@@ -74,6 +113,7 @@ type RateLimits struct {
 	Create     Bucket        `yaml:"create"`
 	Redirect   Bucket        `yaml:"redirect"`
 	Manage     Bucket        `yaml:"manage"`
+	Admin      Bucket        `yaml:"admin"`
 	IdleAfter  time.Duration `yaml:"idle_after"`
 	MaxClients int           `yaml:"max_clients"`
 }
@@ -85,6 +125,7 @@ type CleanupLimits struct {
 	ExpiredGrace         time.Duration `yaml:"expired_grace"`
 	CreatorHashRetention time.Duration `yaml:"creator_hash_retention"`
 	CounterRetention     time.Duration `yaml:"counter_retention"`
+	InviteLabelRetention time.Duration `yaml:"invite_label_retention"`
 }
 
 type ServerLimits struct {
@@ -251,8 +292,13 @@ func (l Limits) validate() error {
 	atLeastOne("manage.top_referrers", l.Manage.TopReferrers)
 	atLeastOne("invites.default_uses", l.Invites.DefaultUses)
 	positive("invites.expire_after", l.Invites.ExpireAfter)
+	if l.Invites.ExpireAfter > MaxInviteLife {
+		errs = append(errs, errors.New("invites.expire_after can be at most 8760h (365 days)"))
+	}
 	positive("invites.mode_cache", l.Invites.ModeCache)
 	positive("invites.mode_timeout", l.Invites.ModeTimeout)
+
+	errs = append(errs, l.Admin.validate()...)
 
 	atLeastOne("clicks.buffer", l.Clicks.Buffer)
 	positive("clicks.flush_interval", l.Clicks.FlushInterval)
@@ -273,6 +319,7 @@ func (l Limits) validate() error {
 	bucket("rate_limits.create", l.Rate.Create)
 	bucket("rate_limits.redirect", l.Rate.Redirect)
 	bucket("rate_limits.manage", l.Rate.Manage)
+	bucket("rate_limits.admin", l.Rate.Admin)
 	positive("rate_limits.idle_after", l.Rate.IdleAfter)
 	atLeastOne("rate_limits.max_clients", l.Rate.MaxClients)
 
@@ -282,8 +329,42 @@ func (l Limits) validate() error {
 	positive("cleanup.expired_grace", l.Cleanup.ExpiredGrace)
 	positive("cleanup.creator_hash_retention", l.Cleanup.CreatorHashRetention)
 	positive("cleanup.counter_retention", l.Cleanup.CounterRetention)
+	positive("cleanup.invite_label_retention", l.Cleanup.InviteLabelRetention)
 
 	return errors.Join(errs...)
+}
+
+func (a AdminLimits) validate() []error {
+	var errs []error
+	need := func(ok bool, message string) {
+		if !ok {
+			errs = append(errs, errors.New("admin."+message))
+		}
+	}
+	need(a.SessionTouch > 0, "session_touch must be greater than zero")
+	need(a.SessionIdle > a.SessionTouch, "session_idle must be longer than session_touch")
+	need(a.SessionMax >= a.SessionIdle, "session_max must be at least session_idle")
+	need(a.Argon2MemoryKiB >= MinArgon2MemoryKiB, fmt.Sprintf("argon2_memory_kib must be at least %d", MinArgon2MemoryKiB))
+	need(a.Argon2Passes >= MinArgon2Passes, fmt.Sprintf("argon2_passes must be at least %d", MinArgon2Passes))
+	need(a.Argon2Lanes >= 1, "argon2_lanes must be at least 1")
+	need(a.MaxPasswordChecks >= 1, "max_password_checks must be at least 1")
+	need(a.SaveTimeout > 0, "save_timeout must be greater than zero")
+
+	need(len(a.WaitSteps) > 0, "wait_steps must have at least one step")
+	var longest time.Duration
+	for _, s := range a.WaitSteps {
+		need(s.Wrong >= 1 && s.Wait > 0, "wait_steps need wrong and wait above zero")
+		need(s.Wait >= longest, "wait_steps can't get shorter")
+		longest = max(longest, s.Wait)
+	}
+	need(a.BlockAfter >= 1, "block_after must be at least 1")
+	need(a.BlockFor >= longest, "block_for must be at least the longest wait")
+	need(a.CloseAfterCodes >= 1, "close_after_codes must be at least 1")
+	need(a.VisitorRetention > longest, "visitor_retention must be longer than every wait")
+	need(a.MaxVisitors >= 1, "max_visitors must be at least 1")
+	need(a.WaitEntriesPerDay >= 1, "wait_entries_per_day must be at least 1")
+	need(a.AuditPageSize >= 1 && a.AuditPageSize <= 100, "audit_page_size must be from 1 to 100")
+	return errs
 }
 
 // decodeStrict rejects unknown keys, so a typo in the file fails loudly

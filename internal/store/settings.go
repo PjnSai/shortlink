@@ -42,11 +42,18 @@ func (s *Settings) InviteMode(ctx context.Context) (*bool, error) {
 	return on, nil
 }
 
+// SetInviteMode is used by the invite-mode command.
 func (s *Settings) SetInviteMode(ctx context.Context, on bool) error {
 	const q = `
 		INSERT INTO settings (key, value) VALUES ($1, to_jsonb($2::boolean))
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`
-	if _, err := s.pool.Exec(ctx, q, settingInviteMode, on); err != nil {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, q, settingInviteMode, on); err != nil {
+			return err
+		}
+		return addAudit(ctx, tx, kindImportant, actorCLI, "invite_mode", "", auditDetails{"on": on})
+	})
+	if err != nil {
 		return fmt.Errorf("set invite mode: %w", err)
 	}
 	return nil

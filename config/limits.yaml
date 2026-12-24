@@ -52,6 +52,7 @@ defaults:
 
   invites:
     # Used by "shortlink invite create" when --uses or --days is left out (30 days).
+    # A code can last 365 days at most.
     default_uses: 20
     expire_after: 720h
     # Invite mode is read when a request needs it and remembered this long,
@@ -59,6 +60,51 @@ defaults:
     mode_cache: 10s
     # If it can't be read in this time, no link is created.
     mode_timeout: 2s
+
+  admin:
+    # A session ends after this long without a request, or this long after
+    # login whatever happens. Its last use is saved at most once per
+    # session_touch, so the idle time is only that exact.
+    session_idle: 30m
+    session_max: 8h
+    session_touch: 1m
+    # Password hashing (Argon2id). These are OWASP's minimums and can only be
+    # raised. A hash keeps the settings it was made with until the next reset.
+    argon2_memory_kib: 19456
+    argon2_passes: 2
+    argon2_lanes: 1
+    # Passwords checked at once, each using the memory above. More get a 503.
+    max_password_checks: 2
+    # Longest a finished check may take to save its result.
+    save_timeout: 5s
+    # After this many more wrong tries in a row, the visitor's address has to
+    # wait. The last step repeats. Nobody else is held up.
+    wait_steps:
+      - {wrong: 5, wait: 15m}
+      - {wrong: 3, wait: 30m}
+      - {wrong: 3, wait: 1h}
+      - {wrong: 3, wait: 2h}
+      - {wrong: 2, wait: 4h}
+      - {wrong: 1, wait: 8h}
+      - {wrong: 1, wait: 16h}
+      - {wrong: 1, wait: 24h}
+    # At this many wrong in a row the visitor's address is blocked (30 days).
+    block_after: 50
+    block_for: 720h
+    # This many wrong codes in a row, from any address, close login until
+    # "admin reset-2fa". Codes only count once the password is right.
+    close_after_codes: 50
+    # Waits are forgotten this long after the last wrong try (7 days). Must be
+    # longer than the longest wait. Blocks are forgotten when they end.
+    visitor_retention: 168h
+    # Visitors with waits kept at once. Past this the oldest go first, and
+    # blocked ones last.
+    max_visitors: 10000
+    # Visitor waits written to the audit log per UTC day. After that, one
+    # entry says there were more.
+    wait_entries_per_day: 200
+    # Audit log entries per page.
+    audit_page_size: 100
 
   database:
     max_conns: 10
@@ -134,6 +180,10 @@ defaults:
     manage:
       burst: 10
       every: 1s
+    # Every admin route, login included. 60 requests a minute.
+    admin:
+      burst: 20
+      every: 1s
     # A visitor's bucket is forgotten after this long without a request.
     idle_after: 10m
     # Visitors tracked at once for each bucket. When full, the one idle
@@ -153,6 +203,9 @@ defaults:
     creator_hash_retention: 720h
     # Daily counters older than this are deleted (30 days).
     counter_retention: 720h
+    # An invite's label is blanked this long after the code expires or is
+    # revoked (90 days), since it may name a person.
+    invite_label_retention: 2160h
 
 production:
   links:
@@ -173,6 +226,10 @@ production:
     manage:
       burst: 5
       every: 3s
+    # 30 admin requests a minute.
+    admin:
+      burst: 20
+      every: 2s
     max_clients: 50000
   cache:
     # Render's free instance has 512 MB of memory.

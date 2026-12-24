@@ -146,8 +146,10 @@ func TestCaps(t *testing.T) {
 }
 
 func TestCleanup(t *testing.T) {
-	s, _ := newLinkStore(t)
+	s, migratorURL := newLinkStore(t)
 	ctx := context.Background()
+	// The app role can't change when a link was made.
+	owner := connect(t, migratorURL)
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 
 	insert := func(t *testing.T, code string, expires *time.Time, hash []byte) int64 {
@@ -198,10 +200,10 @@ func TestCleanup(t *testing.T) {
 		hash := bytes.Repeat([]byte{1}, 32)
 		oldID := insert(t, "hsh0001", nil, hash)
 		newID := insert(t, "hsh0002", nil, hash)
-		if _, err := s.pool.Exec(ctx, "UPDATE links SET created_at = $2 WHERE id = $1", oldID, now.Add(-31*24*time.Hour)); err != nil {
+		if _, err := owner.Exec(ctx, "UPDATE links SET created_at = $2 WHERE id = $1", oldID, now.Add(-31*24*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.pool.Exec(ctx, "UPDATE links SET created_at = $2 WHERE id = $1", newID, now.Add(-29*24*time.Hour)); err != nil {
+		if _, err := owner.Exec(ctx, "UPDATE links SET created_at = $2 WHERE id = $1", newID, now.Add(-29*24*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 

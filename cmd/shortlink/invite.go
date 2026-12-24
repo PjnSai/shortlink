@@ -24,6 +24,7 @@ type inviteStore interface {
 	Create(ctx context.Context, n store.NewInvite) (store.Invite, error)
 	List(ctx context.Context) ([]store.Invite, error)
 	Revoke(ctx context.Context, id int64) error
+	ClearLabel(ctx context.Context, id int64) error
 }
 
 type modeStore interface {
@@ -59,7 +60,7 @@ func setInviteMode(ctx context.Context, s modeStore, limits config.InviteLimits,
 }
 
 func invite(ctx context.Context, s inviteStore, limits config.InviteLimits, args []string, out io.Writer) error {
-	const usage = "usage: shortlink invite create [--uses N] [--days N] [--label TEXT] | list | revoke ID"
+	const usage = "usage: shortlink invite create [--uses N] [--days N] [--label TEXT] | list | revoke ID | clear-label ID"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -68,15 +69,22 @@ func invite(ctx context.Context, s inviteStore, limits config.InviteLimits, args
 		return createInvite(ctx, s, limits, args[1:], out)
 	case args[0] == "list" && len(args) == 1:
 		return listInvites(ctx, s, out)
-	case args[0] == "revoke" && len(args) == 2:
+	case (args[0] == "revoke" || args[0] == "clear-label") && len(args) == 2:
 		id, err := strconv.ParseInt(args[1], 10, 64)
 		if err != nil {
-			return errors.New("the invite to revoke is given by its id, shown by invite list")
+			return errors.New("the invite is given by its id, shown by invite list")
 		}
-		if err := s.Revoke(ctx, id); err != nil {
+		if args[0] == "revoke" {
+			if err := s.Revoke(ctx, id); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(out, "invite %d revoked\n", id)
+			return nil
+		}
+		if err := s.ClearLabel(ctx, id); err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(out, "invite %d revoked\n", id)
+		_, _ = fmt.Fprintf(out, "label of invite %d blanked\n", id)
 		return nil
 	}
 	return errors.New(usage)
@@ -84,8 +92,7 @@ func invite(ctx context.Context, s inviteStore, limits config.InviteLimits, args
 
 func createInvite(ctx context.Context, s inviteStore, limits config.InviteLimits, args []string, out io.Writer) error {
 	const day = 24 * time.Hour
-	// 100 years, which also keeps the duration from overflowing.
-	const maxDays = 36500
+	const maxDays = int(config.MaxInviteLife / day)
 
 	flags := flag.NewFlagSet("invite create", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)

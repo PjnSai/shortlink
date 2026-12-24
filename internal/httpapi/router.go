@@ -63,6 +63,7 @@ type Counters interface {
 	RateLimit(route string)
 	CreateRefused(reason string)
 	NeverIssuedCode()
+	AdminLogin(result string)
 }
 
 // LinkCaps are the site-wide limits on creating links.
@@ -111,10 +112,13 @@ type Deps struct {
 	CreateLimit   RateLimiter
 	RedirectLimit RateLimiter
 	ManageLimit   RateLimiter
+	// Admin is required, and so is everything in it.
+	Admin AdminDeps
 	// StatsDays and TopReferrers bound what the manage route returns.
 	StatsDays    int
 	TopReferrers int
-	// CreatorKey keys the creator IP hash. Required.
+	// CreatorKey keys the creator IP hash and the one for failed admin
+	// logins. Required.
 	CreatorKey     []byte
 	Caps           LinkCaps
 	Codes          *codegen.Generator
@@ -138,6 +142,9 @@ func NewRouter(d Deps) http.Handler {
 	if d.Key == nil || d.KeyWait <= 0 {
 		panic("httpapi: the key check is required")
 	}
+	if !d.Admin.complete() {
+		panic("httpapi: the admin settings are required")
+	}
 	if d.Now == nil {
 		d.Now = time.Now
 	}
@@ -158,6 +165,7 @@ func NewRouter(d Deps) http.Handler {
 	// Reads the database at most once per mode_cache, but shares the redirect
 	// limit so it can't be hammered either.
 	mux.Handle("GET /api/v1/config", rateLimited(d, "config", d.RedirectLimit, tooManyJSON, handleConfig(d)))
+	addAdminRoutes(mux, d)
 	if d.Metrics != nil && !d.Production {
 		mux.Handle("GET /metrics", d.Metrics)
 	}

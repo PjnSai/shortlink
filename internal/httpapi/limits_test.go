@@ -23,10 +23,11 @@ type fakeCounters struct {
 	refused map[string]int
 	// neverIssued counts codes refused without a lookup.
 	neverIssued int
+	logins      map[string]int
 }
 
 func newFakeCounters() *fakeCounters {
-	return &fakeCounters{limited: map[string]int{}, refused: map[string]int{}}
+	return &fakeCounters{limited: map[string]int{}, refused: map[string]int{}, logins: map[string]int{}}
 }
 
 func (c *fakeCounters) RateLimit(route string) {
@@ -45,6 +46,12 @@ func (c *fakeCounters) NeverIssuedCode() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.neverIssued++
+}
+
+func (c *fakeCounters) AdminLogin(result string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.logins[result]++
 }
 
 // send makes a request as if from the given address.
@@ -315,6 +322,10 @@ func TestRouterRefusesToRunWithoutLimits(t *testing.T) {
 		"no creator key":    func(d *Deps) { d.CreatorKey = nil },
 		"no daily cap":      func(d *Deps) { d.Caps.Daily = 0 },
 		"no stored cap":     func(d *Deps) { d.Caps.Stored = 0 },
+		"no admin limit":    func(d *Deps) { d.Admin.Limit = nil },
+		"no admin keys":     func(d *Deps) { d.Admin.Keys = nil },
+		"no admin store":    func(d *Deps) { d.Admin.Store = nil },
+		"no admin settings": func(d *Deps) { d.Admin.MaxPasswordChecks = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := testDeps(nil, newFakeLinks())

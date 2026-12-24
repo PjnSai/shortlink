@@ -15,13 +15,22 @@ const (
 	KindExpiredLinks  = "expired_links"
 	KindCreatorHashes = "creator_hashes"
 	KindCounters      = "daily_counters"
+	KindInviteLabels  = "invite_labels"
+	KindSessions      = "admin_sessions"
+	KindLoginWaits    = "login_waits"
+	KindAudit         = "audit_log"
 )
 
-// Store is the part of store.Links the job needs.
+// Store is what the job needs from store.Links, store.Invites and store.Admin.
+// The admin's own limits say how long sessions and waits last.
 type Store interface {
 	DeleteExpired(ctx context.Context, before time.Time, batch int) (int64, error)
 	ClearCreatorHashes(ctx context.Context, before time.Time) (int64, error)
 	DeleteOldCounters(ctx context.Context, before time.Time) (int64, error)
+	ClearOldLabels(ctx context.Context, before time.Time) (int64, error)
+	DeleteOldSessions(ctx context.Context, now time.Time) (int64, error)
+	DeleteOldWaits(ctx context.Context, now time.Time) (int64, error)
+	EraseOldAudit(ctx context.Context, batch int) (int64, error)
 }
 
 // Counters feeds /metrics. metrics.Metrics implements it.
@@ -96,6 +105,14 @@ func (j *Job) RunOnce(ctx context.Context) error {
 	step(KindCreatorHashes, n, err)
 	n, err = j.store.DeleteOldCounters(ctx, today.Add(-j.limits.CounterRetention))
 	step(KindCounters, n, err)
+	n, err = j.store.ClearOldLabels(ctx, now.Add(-j.limits.InviteLabelRetention))
+	step(KindInviteLabels, n, err)
+	n, err = j.store.DeleteOldSessions(ctx, now)
+	step(KindSessions, n, err)
+	n, err = j.store.DeleteOldWaits(ctx, now)
+	step(KindLoginWaits, n, err)
+	n, err = j.store.EraseOldAudit(ctx, j.limits.BatchSize)
+	step(KindAudit, n, err)
 	if parent.Err() != nil {
 		return nil
 	}
