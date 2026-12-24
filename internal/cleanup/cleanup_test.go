@@ -19,6 +19,10 @@ type fakeStore struct {
 	batch    int
 	hashes   time.Time
 	counters time.Time
+	labels   time.Time
+	sessions time.Time
+	waits    time.Time
+	audit    int
 	failOn   string
 	// slow makes DeleteExpired wait until its context ends, like a database
 	// that has stopped answering.
@@ -63,6 +67,26 @@ func (f *fakeStore) DeleteOldCounters(_ context.Context, before time.Time) (int6
 	return 1, nil
 }
 
+func (f *fakeStore) ClearOldLabels(_ context.Context, before time.Time) (int64, error) {
+	f.labels = before
+	return 4, nil
+}
+
+func (f *fakeStore) DeleteOldSessions(_ context.Context, now time.Time) (int64, error) {
+	f.sessions = now
+	return 5, nil
+}
+
+func (f *fakeStore) DeleteOldWaits(_ context.Context, now time.Time) (int64, error) {
+	f.waits = now
+	return 6, nil
+}
+
+func (f *fakeStore) EraseOldAudit(_ context.Context, batch int) (int64, error) {
+	f.audit = batch
+	return 7, nil
+}
+
 type fakeCounters struct {
 	mu      sync.Mutex
 	cleaned map[string]int64
@@ -89,6 +113,7 @@ func testLimits() config.CleanupLimits {
 		ExpiredGrace:         7 * 24 * time.Hour,
 		CreatorHashRetention: 30 * 24 * time.Hour,
 		CounterRetention:     30 * 24 * time.Hour,
+		InviteLabelRetention: 90 * 24 * time.Hour,
 	}
 }
 
@@ -121,6 +146,15 @@ func TestCutoffsComeFromTheRetentionSettings(t *testing.T) {
 	if want := time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC); !s.counters.Equal(want) {
 		t.Errorf("counter cutoff = %v, want %v", s.counters, want)
 	}
+	if want := time.Date(2026, 9, 20, 10, 30, 0, 0, time.UTC); !s.labels.Equal(want) {
+		t.Errorf("invite label cutoff = %v, want %v (90 days back)", s.labels, want)
+	}
+	if !s.sessions.Equal(fixedNow) || !s.waits.Equal(fixedNow) || s.audit != 1000 {
+		t.Errorf("admin steps got %v, %v and batch %d", s.sessions, s.waits, s.audit)
+	}
+	if c.cleaned[KindInviteLabels] != 4 || c.cleaned[KindSessions] != 5 || c.cleaned[KindLoginWaits] != 6 || c.cleaned[KindAudit] != 7 {
+		t.Errorf("admin metrics = %v", c.cleaned)
+	}
 	if c.cleaned[KindExpiredLinks] != 3 || c.cleaned[KindCreatorHashes] != 2 || c.cleaned[KindCounters] != 1 {
 		t.Errorf("metrics = %v", c.cleaned)
 	}
@@ -132,7 +166,7 @@ func TestOneFailedStepDoesntStopTheRest(t *testing.T) {
 	if err := j.RunOnce(context.Background()); err == nil {
 		t.Error("expected the failure to be returned")
 	}
-	if s.hashes.IsZero() || s.counters.IsZero() {
+	if s.hashes.IsZero() || s.counters.IsZero() || s.labels.IsZero() || s.sessions.IsZero() || s.waits.IsZero() || s.audit == 0 {
 		t.Error("later steps were skipped after a failure")
 	}
 	if c.failed != 1 {
