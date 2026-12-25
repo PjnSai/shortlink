@@ -41,19 +41,24 @@ type auditDetails map[string]any
 // neither is saved without the other. target is an id or a code. Nothing
 // personal goes in: no addresses, destinations, labels or typed text.
 func addAudit(ctx context.Context, tx pgx.Tx, kind, actor, action, target string, details auditDetails) error {
+	_, err := addAuditID(ctx, tx, kind, actor, action, target, details)
+	return err
+}
+
+func addAuditID(ctx context.Context, tx pgx.Tx, kind, actor, action, target string, details auditDetails) (id int64, err error) {
 	if details == nil {
 		details = auditDetails{}
 	}
 	data, err := json.Marshal(details)
 	if err != nil {
-		return fmt.Errorf("audit entry: %w", err)
+		return 0, fmt.Errorf("audit entry: %w", err)
 	}
-	_, err = tx.Exec(ctx, "INSERT INTO audit_log (kind, actor, action, target, details) VALUES ($1, $2, $3, $4, $5::text::jsonb)",
-		kind, actor, action, target, string(data))
+	err = tx.QueryRow(ctx, "INSERT INTO audit_log (kind, actor, action, target, details) VALUES ($1, $2, $3, $4, $5::text::jsonb) RETURNING id",
+		kind, actor, action, target, string(data)).Scan(&id)
 	if err != nil {
-		return fmt.Errorf("audit entry: %w", err)
+		return 0, fmt.Errorf("audit entry: %w", err)
 	}
-	return nil
+	return id, nil
 }
 
 // AuditPage returns a page of entries, newest first, counting from page 1,

@@ -90,7 +90,7 @@ func TestManage(t *testing.T) {
 
 	t.Run("a disabled link can be seen but not deleted", func(t *testing.T) {
 		insertWithToken(t, s, "dis0001", hashOf(6))
-		if err := s.SetStatus(ctx, "dis0001", StatusDisabled); err != nil {
+		if err := s.Disable(ctx, "dis0001", "spam"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Delete(ctx, "dis0001", hashOf(6)); !errors.Is(err, ErrDisabled) {

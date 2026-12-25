@@ -18,11 +18,11 @@ var ErrDisabled = errors.New("link is disabled")
 // code both give ErrNotFound.
 func (s *Links) ByToken(ctx context.Context, code string, tokenHash []byte) (Link, error) {
 	const q = `
-		SELECT id, code, target_url, target_host, status, created_at, expires_at
+		SELECT id, code, target_url, target_host, status, created_at, expires_at, disabled_at, hold_until
 		FROM links WHERE code = $1 AND manage_token_hash = $2`
 	var l Link
 	err := s.pool.QueryRow(ctx, q, code, tokenHash).
-		Scan(&l.ID, &l.Code, &l.TargetURL, &l.TargetHost, &l.Status, &l.CreatedAt, &l.ExpiresAt)
+		Scan(&l.ID, &l.Code, &l.TargetURL, &l.TargetHost, &l.Status, &l.CreatedAt, &l.ExpiresAt, &l.DisabledAt, &l.HoldUntil)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Link{}, ErrNotFound
 	}
@@ -117,17 +117,23 @@ func (s *Links) RotateToken(ctx context.Context, code string, oldHash, newHash [
 	return nil
 }
 
-// Delete removes a link and its stats for whoever holds its token. The
-// status is checked in the same statement, so a link disabled a moment
+// Delete removes a link and its stats for whoever holds its token, and keeps
+// a record of it for 90 days that only the admin can see. The status is checked in the same statement, so a link disabled a moment
 // earlier is kept. Anything that caches links has to clear its copy too;
 // cache.Cache.Delete does both.
 func (s *Links) Delete(ctx context.Context, code string, tokenHash []byte) error {
+	const q = `
+		WITH gone AS (
+			DELETE FROM links WHERE code = $1 AND manage_token_hash = $2 AND status <> '` + StatusDisabled + `'
+			RETURNING code, target_url, created_at
+		)
+		INSERT INTO deleted_links (code, target_url, created_at, deleted_by)
+		SELECT code, target_url, created_at, '` + deletedByCreator + `' FROM gone`
 	var deleted bool
 	// A transaction, so a delete that outlasts ctx is rolled back instead of
 	// finishing later with nobody waiting for it.
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			"DELETE FROM links WHERE code = $1 AND manage_token_hash = $2 AND status <> '"+StatusDisabled+"'", code, tokenHash)
+		tag, err := tx.Exec(ctx, q, code, tokenHash)
 		deleted = err == nil && tag.RowsAffected() > 0
 		return err
 	})

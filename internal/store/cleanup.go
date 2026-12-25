@@ -8,20 +8,55 @@ import (
 
 // DeleteExpired deletes links that expired before the cutoff, batch rows at
 // a time so no single statement holds locks for long. Their stats go with
-// them (ON DELETE CASCADE).
+// them (ON DELETE CASCADE). Disabled links are left to DeleteOldDisabled.
 func (s *Links) DeleteExpired(ctx context.Context, before time.Time, batch int) (int64, error) {
 	const q = `
 		DELETE FROM links WHERE id IN (
-			SELECT id FROM links WHERE expires_at < $1 LIMIT $2
+			SELECT id FROM links WHERE expires_at < $1 AND status <> '` + StatusDisabled + `' LIMIT $2
 		)`
+	return s.deleteInBatches(ctx, "delete expired links", q, batch, before)
+}
+
+// DeleteOldDisabled erases links disabled before the cutoff, unless a hold
+// lasts past now.
+func (s *Links) DeleteOldDisabled(ctx context.Context, before, now time.Time, batch int) (int64, error) {
+	const q = `
+		DELETE FROM links WHERE id IN (
+			SELECT id FROM links WHERE disabled_at < $1 AND (hold_until IS NULL OR hold_until < $2) LIMIT $3
+		)`
+	return s.deleteInBatches(ctx, "delete old disabled links", q, batch, before, now)
+}
+
+// EraseOldDeleted erases the records of links deleted before the cutoff.
+func (s *Links) EraseOldDeleted(ctx context.Context, before time.Time, batch int) (int64, error) {
+	const q = `
+		DELETE FROM deleted_links WHERE id IN (
+			SELECT id FROM deleted_links WHERE deleted_at < $1 LIMIT $2
+		)`
+	return s.deleteInBatches(ctx, "erase old deleted-link records", q, batch, before)
+}
+
+// EraseOldUnblocked erases the records of domains unblocked before the cutoff.
+func (s *Links) EraseOldUnblocked(ctx context.Context, before time.Time, batch int) (int64, error) {
+	const q = `
+		DELETE FROM unblocked_domains WHERE id IN (
+			SELECT id FROM unblocked_domains WHERE unblocked_at < $1 LIMIT $2
+		)`
+	return s.deleteInBatches(ctx, "erase old unblocked-domain records", q, batch, before)
+}
+
+// deleteInBatches repeats a delete until it finds less than a full batch. The
+// batch size is the query's last parameter.
+func (s *Links) deleteInBatches(ctx context.Context, doing, query string, batch int, args ...any) (int64, error) {
 	if batch < 1 {
-		return 0, fmt.Errorf("delete expired links: batch size %d", batch)
+		return 0, fmt.Errorf("%s: batch size %d", doing, batch)
 	}
+	args = append(args, batch)
 	var total int64
 	for {
-		tag, err := s.pool.Exec(ctx, q, before, batch)
+		tag, err := s.pool.Exec(ctx, query, args...)
 		if err != nil {
-			return total, fmt.Errorf("delete expired links: %w", err)
+			return total, fmt.Errorf("%s: %w", doing, err)
 		}
 		total += tag.RowsAffected()
 		if tag.RowsAffected() < int64(batch) {
