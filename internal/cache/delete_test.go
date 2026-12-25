@@ -206,9 +206,12 @@ func quickClears() config.CacheLimits {
 }
 
 func TestRedisRestartingCannotBringALinkBack(t *testing.T) {
-	changes := map[string]func(c *Cache) error{
-		"delete":  func(c *Cache) error { return c.Delete(context.Background(), "chg1234", nil) },
-		"disable": func(c *Cache) error { return c.SetStatus(context.Background(), "chg1234", store.StatusDisabled) },
+	changes := map[string]func(c *Cache, src Source) error{
+		"delete": func(c *Cache, _ Source) error { return c.Delete(context.Background(), "chg1234", nil) },
+		"disable": func(c *Cache, src Source) error {
+			_, err := setStatus(c, src, "chg1234", store.StatusDisabled)
+			return err
+		},
 	}
 	for name, change := range changes {
 		t.Run(name, func(t *testing.T) {
@@ -225,7 +228,7 @@ func TestRedisRestartingCannotBringALinkBack(t *testing.T) {
 			<-late.read
 
 			c := New(src, rdb, quickClears(), discardLogger(), nil)
-			if err := change(c); err != nil {
+			if err := change(c, src); err != nil {
 				t.Fatal(err)
 			}
 			restartRedis(t, rdb, "chg1234")
@@ -349,7 +352,7 @@ func TestCachingResumesAfterTheMarker(t *testing.T) {
 	limits := testLimits()
 	limits.ChangeMarker = 100 * time.Millisecond
 	c := New(src, rdb, limits, discardLogger(), nil)
-	if err := c.SetStatus(ctx, "dis1234", store.StatusDisabled); err != nil {
+	if _, err := setStatus(c, src, "dis1234", store.StatusDisabled); err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, c, "dis1234")

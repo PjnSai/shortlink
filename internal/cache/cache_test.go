@@ -102,9 +102,22 @@ func testLimits() config.CacheLimits {
 		ChangeMarker:    time.Minute,
 		ClearAgainAfter: 6 * time.Second,
 		ClearRetry:      time.Second,
+		ClearBatch:      2,
 		BreakerFailures: 5,
 		BreakerCooldown: time.Minute,
 	}
+}
+
+// setStatus changes a link the way the admin's store does.
+func setStatus(c *Cache, src Source, code, status string) (cleared bool, err error) {
+	return c.Change(context.Background(), func(ctx context.Context) ([]string, error) {
+		if err := src.(interface {
+			SetStatus(ctx context.Context, code, status string) error
+		}).SetStatus(ctx, code, status); err != nil {
+			return nil, err
+		}
+		return []string{code}, nil
+	})
 }
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -280,8 +293,8 @@ func TestDisablingClearsTheMemoryCache(t *testing.T) {
 	c := New(src, nil, testLimits(), discardLogger(), nil)
 
 	mustGet(t, c, "abc1234")
-	if err := c.SetStatus(context.Background(), "abc1234", store.StatusDisabled); err != nil {
-		t.Fatalf("SetStatus: %v", err)
+	if cleared, err := setStatus(c, src, "abc1234", store.StatusDisabled); err != nil || !cleared {
+		t.Fatalf("disabling: %v %v", cleared, err)
 	}
 	if l := mustGet(t, c, "abc1234"); l.Status != store.StatusDisabled {
 		t.Errorf("status after disabling = %q, want disabled", l.Status)
@@ -294,8 +307,8 @@ func TestFailedStatusChangeLeavesCacheAlone(t *testing.T) {
 	mustGet(t, c, "abc1234")
 
 	src.statusErr = errors.New("database down")
-	if err := c.SetStatus(context.Background(), "abc1234", store.StatusDisabled); err == nil {
-		t.Fatal("SetStatus hid the database error")
+	if _, err := setStatus(c, src, "abc1234", store.StatusDisabled); err == nil {
+		t.Fatal("the change hid the database error")
 	}
 	mustGet(t, c, "abc1234")
 	if src.count() != 1 {
@@ -377,8 +390,8 @@ func TestRedisLayer(t *testing.T) {
 		first := New(src, rdb, testLimits(), discardLogger(), nil)
 		mustGet(t, first, "dis1234")
 
-		if err := first.SetStatus(ctx, "dis1234", store.StatusDisabled); err != nil {
-			t.Fatalf("SetStatus: %v", err)
+		if cleared, err := setStatus(first, src, "dis1234", store.StatusDisabled); err != nil || !cleared {
+			t.Fatalf("disabling: %v %v", cleared, err)
 		}
 		if n, _ := rdb.Exists(ctx, "l:dis1234").Result(); n != 0 {
 			t.Fatal("redis still holds the link after disabling")
@@ -440,8 +453,8 @@ func TestRedirectsKeepWorkingWhenRedisStops(t *testing.T) {
 	}
 
 	// A status change still has to report that Redis couldn't be cleared.
-	if err := c.SetStatus(ctx, codes[1], store.StatusDisabled); err == nil {
-		t.Error("SetStatus said the cache was cleared while redis is down")
+	if cleared, _ := setStatus(c, src, codes[1], store.StatusDisabled); cleared {
+		t.Error("the change said the cache was cleared while redis is down")
 	}
 	if l := mustGet(t, c, codes[1]); l.Status != store.StatusDisabled {
 		t.Errorf("this server still serves status %q after disabling", l.Status)
