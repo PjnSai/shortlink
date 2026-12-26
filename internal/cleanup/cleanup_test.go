@@ -23,6 +23,9 @@ type fakeStore struct {
 	sessions time.Time
 	waits    time.Time
 	audit    int
+	disabled [2]time.Time
+	deleted  time.Time
+	unblock  time.Time
 	failOn   string
 	// slow makes DeleteExpired wait until its context ends, like a database
 	// that has stopped answering.
@@ -87,6 +90,21 @@ func (f *fakeStore) EraseOldAudit(_ context.Context, batch int) (int64, error) {
 	return 7, nil
 }
 
+func (f *fakeStore) DeleteOldDisabled(_ context.Context, before, now time.Time, _ int) (int64, error) {
+	f.disabled = [2]time.Time{before, now}
+	return 8, nil
+}
+
+func (f *fakeStore) EraseOldDeleted(_ context.Context, before time.Time, _ int) (int64, error) {
+	f.deleted = before
+	return 9, nil
+}
+
+func (f *fakeStore) EraseOldUnblocked(_ context.Context, before time.Time, _ int) (int64, error) {
+	f.unblock = before
+	return 10, nil
+}
+
 type fakeCounters struct {
 	mu      sync.Mutex
 	cleaned map[string]int64
@@ -114,6 +132,9 @@ func testLimits() config.CleanupLimits {
 		CreatorHashRetention: 30 * 24 * time.Hour,
 		CounterRetention:     30 * 24 * time.Hour,
 		InviteLabelRetention: 90 * 24 * time.Hour,
+		DisabledRetention:    91 * 24 * time.Hour,
+		DeletedRetention:     92 * 24 * time.Hour,
+		UnblockedRetention:   93 * 24 * time.Hour,
 	}
 }
 
@@ -152,6 +173,15 @@ func TestCutoffsComeFromTheRetentionSettings(t *testing.T) {
 	if !s.sessions.Equal(fixedNow) || !s.waits.Equal(fixedNow) || s.audit != 1000 {
 		t.Errorf("admin steps got %v, %v and batch %d", s.sessions, s.waits, s.audit)
 	}
+	if !s.disabled[0].Equal(fixedNow.AddDate(0, 0, -91)) || !s.disabled[1].Equal(fixedNow) || !s.deleted.Equal(fixedNow.AddDate(0, 0, -92)) {
+		t.Errorf("disabled links cutoff = %v, deleted records %v", s.disabled, s.deleted)
+	}
+	if !s.unblock.Equal(fixedNow.AddDate(0, 0, -93)) {
+		t.Errorf("unblocked domains cutoff = %v", s.unblock)
+	}
+	if c.cleaned[KindDisabled] != 8 || c.cleaned[KindDeleted] != 9 || c.cleaned[KindUnblocked] != 10 {
+		t.Errorf("link metrics = %v", c.cleaned)
+	}
 	if c.cleaned[KindInviteLabels] != 4 || c.cleaned[KindSessions] != 5 || c.cleaned[KindLoginWaits] != 6 || c.cleaned[KindAudit] != 7 {
 		t.Errorf("admin metrics = %v", c.cleaned)
 	}
@@ -166,7 +196,7 @@ func TestOneFailedStepDoesntStopTheRest(t *testing.T) {
 	if err := j.RunOnce(context.Background()); err == nil {
 		t.Error("expected the failure to be returned")
 	}
-	if s.hashes.IsZero() || s.counters.IsZero() || s.labels.IsZero() || s.sessions.IsZero() || s.waits.IsZero() || s.audit == 0 {
+	if s.hashes.IsZero() || s.counters.IsZero() || s.labels.IsZero() || s.sessions.IsZero() || s.waits.IsZero() || s.audit == 0 || s.disabled[0].IsZero() || s.deleted.IsZero() || s.unblock.IsZero() {
 		t.Error("later steps were skipped after a failure")
 	}
 	if c.failed != 1 {
