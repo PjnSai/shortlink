@@ -325,6 +325,11 @@ func TestRouterRefusesToRunWithoutLimits(t *testing.T) {
 		"no admin limit":    func(d *Deps) { d.Admin.Limit = nil },
 		"no admin keys":     func(d *Deps) { d.Admin.Keys = nil },
 		"no admin store":    func(d *Deps) { d.Admin.Store = nil },
+		"no pause switch":   func(d *Deps) { d.Paused = nil },
+		"no retention":      func(d *Deps) { d.DisabledRetention = 0 },
+		"no admin links":    func(d *Deps) { d.Admin.Links = nil },
+		"no admin invites":  func(d *Deps) { d.Admin.Invites = nil },
+		"no admin switches": func(d *Deps) { d.Admin.Switches = nil },
 		"no admin settings": func(d *Deps) { d.Admin.MaxPasswordChecks = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -142,6 +142,13 @@ func testAdminDeps() AdminDeps {
 		NoAccountHash:     ownerHash,
 		MaxPasswordChecks: 2,
 		SaveTimeout:       time.Second,
+		Links:             &fakeControls{},
+		Invites:           fakeInvites{&fakeControls{}},
+		Switches:          &fakeControls{},
+		InviteUses:        20,
+		InviteLife:        720 * time.Hour,
+		ReferrerCap:       50000,
+		ListPageSize:      50,
 	}
 }
 
@@ -228,7 +235,7 @@ func TestAdminRoutesNeedASession(t *testing.T) {
 	for pattern := range adminRoutes(d) {
 		routes = append(routes, pattern)
 	}
-	if len(routes) < 7 {
+	if len(routes) < 26 {
 		t.Fatalf("only %d routes to check", len(routes))
 	}
 	for _, route := range routes {

@@ -17,9 +17,6 @@ import (
 	"github.com/PjnSai/shortlink/internal/store"
 )
 
-// maxLabelLength is the CHECK constraint on invite_codes.label.
-const maxLabelLength = 100
-
 type inviteStore interface {
 	Create(ctx context.Context, n store.NewInvite) (store.Invite, error)
 	List(ctx context.Context) ([]store.Invite, error)
@@ -92,7 +89,6 @@ func invite(ctx context.Context, s inviteStore, limits config.InviteLimits, args
 
 func createInvite(ctx context.Context, s inviteStore, limits config.InviteLimits, args []string, out io.Writer) error {
 	const day = 24 * time.Hour
-	const maxDays = int(config.MaxInviteLife / day)
 
 	flags := flag.NewFlagSet("invite create", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -111,12 +107,12 @@ func createInvite(ctx context.Context, s inviteStore, limits config.InviteLimits
 	switch {
 	case flags.NArg() > 0:
 		return fmt.Errorf("unexpected %q (put quotes around a label with spaces)", flags.Arg(0))
-	case *uses < 1 || *uses > 1_000_000:
-		return errors.New("--uses must be from 1 to 1000000")
-	case *days < 0 || *days > maxDays || expiresIn <= 0:
-		return fmt.Errorf("--days must be from 1 to %d", maxDays)
-	case utf8.RuneCountInString(*label) > maxLabelLength:
-		return fmt.Errorf("--label can be at most %d characters", maxLabelLength)
+	case *uses < 1 || *uses > invites.MaxUses:
+		return fmt.Errorf("--uses must be from 1 to %d", invites.MaxUses)
+	case *days < 0 || *days > invites.MaxDays || expiresIn <= 0:
+		return fmt.Errorf("--days must be from 1 to %d", invites.MaxDays)
+	case utf8.RuneCountInString(*label) > invites.MaxLabel:
+		return fmt.Errorf("--label can be at most %d characters", invites.MaxLabel)
 	}
 
 	code, hash, err := invites.NewCode()

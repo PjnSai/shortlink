@@ -42,11 +42,26 @@ type AdminDeps struct {
 	// MaxPasswordChecks is how many run at once. Each uses a lot of memory.
 	MaxPasswordChecks int
 	SaveTimeout       time.Duration
+
+	Links    ControlStore
+	Invites  InviteStore
+	Switches SwitchStore
+	// Cache runs changes to links. Left nil, there's nothing to clear, which
+	// is only right without a cache.
+	Cache LinkChanger
+	// InviteUses and InviteLife are for an invite made without saying.
+	InviteUses int
+	InviteLife time.Duration
+	// ReferrerCap is only shown, next to how much of it today has used.
+	ReferrerCap  int64
+	ListPageSize int
 }
 
 func (a AdminDeps) complete() bool {
 	return a.Store != nil && a.Keys != nil && a.Limit != nil && a.NoAccountHash != "" &&
-		a.MaxPasswordChecks >= 1 && a.SaveTimeout > 0
+		a.MaxPasswordChecks >= 1 && a.SaveTimeout > 0 &&
+		a.Links != nil && a.Invites != nil && a.Switches != nil &&
+		a.InviteUses >= 1 && a.InviteLife > 0 && a.ReferrerCap >= 1 && a.ListPageSize >= 1
 }
 
 // adminHandler is a route that needs a session, which it's given.
@@ -60,11 +75,13 @@ type adminSession struct {
 // adminRoutes lists every admin route except login. They're only reachable
 // through requireAdmin, so a new one can't be left open by mistake.
 func adminRoutes(d Deps) map[string]adminHandler {
-	return map[string]adminHandler{
+	routes := map[string]adminHandler{
 		"POST " + adminPath + "logout": handleLogout(d),
 		"GET " + adminPath + "me":      handleMe,
 		"GET " + adminPath + "audit":   handleAudit(d),
 	}
+	addControls(routes, d)
+	return routes
 }
 
 func addAdminRoutes(mux *http.ServeMux, d Deps) {

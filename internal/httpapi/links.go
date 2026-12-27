@@ -67,7 +67,7 @@ func handleCreate(d Deps) http.HandlerFunc {
 			return
 		}
 		if blocked {
-			writeError(w, http.StatusBadRequest, validate.CodeNotAllowed, "Links to this domain can't be shortened.")
+			refuseDomain(w)
 			return
 		}
 
@@ -100,6 +100,7 @@ func handleCreate(d Deps) http.HandlerFunc {
 		link, err := insertWithFreshCode(r, d, store.NewLink{
 			TargetURL:       target.URL,
 			TargetHost:      target.Host,
+			Domains:         target.Domains(),
 			ManageTokenHash: tokenHash,
 			ExpiresAt:       expires,
 			CreatorIPHash:   limits.CreatorHash(d.CreatorKey, client),
@@ -108,6 +109,15 @@ func handleCreate(d Deps) http.HandlerFunc {
 		switch {
 		case errors.Is(err, store.ErrInviteInvalid):
 			refuseInvite(w, d)
+			return
+		case errors.Is(err, store.ErrBlocked):
+			refuseDomain(w)
+			return
+		case errors.Is(err, store.ErrPaused):
+			d.countRefused("paused")
+			w.Header().Set("Retry-After", strconv.Itoa(pausedRetry))
+			writeError(w, http.StatusServiceUnavailable, "creation_paused",
+				"Creating new links is paused right now. Existing links still work.")
 			return
 		case errors.Is(err, store.ErrDailyCap):
 			d.countRefused("daily_cap")
@@ -182,6 +192,13 @@ func refuseInvite(w http.ResponseWriter, d Deps) {
 	d.countRefused("invite")
 	writeError(w, http.StatusForbidden, "invite_required", "A valid invite code is needed to create links.")
 }
+
+func refuseDomain(w http.ResponseWriter) {
+	writeError(w, http.StatusBadRequest, validate.CodeNotAllowed, "Links to this domain can't be shortened.")
+}
+
+// pausedRetry is a guess in seconds: only the admin knows when a pause ends.
+const pausedRetry = 600
 
 // storageFullRetry is a guess in seconds: room comes back as the cleanup job,
 // which runs hourly, deletes expired links.
