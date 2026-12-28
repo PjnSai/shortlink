@@ -42,6 +42,12 @@ type InviteMode interface {
 	Required(ctx context.Context) (bool, error)
 }
 
+// PauseSwitch says whether creating links is paused. store.Settings
+// implements it.
+type PauseSwitch interface {
+	CreationPaused(ctx context.Context) (bool, error)
+}
+
 // KeyChecker confirms CODEGEN_KEY is the key stored codes were made with.
 // codegen.KeyCheck implements it.
 type KeyChecker interface {
@@ -91,6 +97,9 @@ type Deps struct {
 	Deleter LinkDeleter
 	// Invites is required, so a missing setting can't leave creating open.
 	Invites InviteMode
+	// Paused is only for telling the create page. Creating a link checks for
+	// itself. Required.
+	Paused PauseSwitch
 	// Key is required. No link is created until it confirms the key.
 	Key KeyChecker
 	// KeyWait is how long a create waits for that.
@@ -117,6 +126,8 @@ type Deps struct {
 	// StatsDays and TopReferrers bound what the manage route returns.
 	StatsDays    int
 	TopReferrers int
+	// DisabledRetention is how long a disabled link is kept without a hold.
+	DisabledRetention time.Duration
 	// CreatorKey keys the creator IP hash and the one for failed admin
 	// logins. Required.
 	CreatorKey     []byte
@@ -139,6 +150,9 @@ func NewRouter(d Deps) http.Handler {
 	if len(d.CreatorKey) == 0 || d.Caps.Daily < 1 || d.Caps.Stored < 1 || d.Invites == nil || d.StatsDays < 1 || d.TopReferrers < 1 {
 		panic("httpapi: caps, the creator key, invite mode and stats limits are required")
 	}
+	if d.Paused == nil || d.DisabledRetention <= 0 {
+		panic("httpapi: the pause switch and the disabled link retention are required")
+	}
 	if d.Key == nil || d.KeyWait <= 0 {
 		panic("httpapi: the key check is required")
 	}
@@ -154,6 +168,9 @@ func NewRouter(d Deps) http.Handler {
 	if d.Deleter == nil {
 		d.Deleter = d.Links
 	}
+	if d.Admin.Cache == nil {
+		d.Admin.Cache = noCache{}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealth)
@@ -162,8 +179,7 @@ func NewRouter(d Deps) http.Handler {
 	mux.Handle("GET /api/v1/manage/{code}", rateLimited(d, "manage", d.ManageLimit, tooManyJSON, handleManage(d)))
 	mux.Handle("DELETE /api/v1/manage/{code}", rateLimited(d, "manage", d.ManageLimit, tooManyJSON, handleDelete(d)))
 	mux.Handle("POST /api/v1/manage/{code}/rotate", rateLimited(d, "manage", d.ManageLimit, tooManyJSON, handleRotate(d)))
-	// Reads the database at most once per mode_cache, but shares the redirect
-	// limit so it can't be hammered either.
+	// Reads the database, so it shares the redirect limit.
 	mux.Handle("GET /api/v1/config", rateLimited(d, "config", d.RedirectLimit, tooManyJSON, handleConfig(d)))
 	addAdminRoutes(mux, d)
 	if d.Metrics != nil && !d.Production {

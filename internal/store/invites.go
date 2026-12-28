@@ -27,12 +27,12 @@ const (
 )
 
 type Invite struct {
-	ID        int64
-	Label     string
-	MaxUses   int
-	Uses      int
-	ExpiresAt time.Time
-	State     string
+	ID        int64     `json:"id"`
+	Label     string    `json:"label"`
+	MaxUses   int       `json:"max_uses"`
+	Uses      int       `json:"uses"`
+	ExpiresAt time.Time `json:"expires_at"`
+	State     string    `json:"state"`
 }
 
 type NewInvite struct {
@@ -42,14 +42,21 @@ type NewInvite struct {
 	ExpiresIn time.Duration
 }
 
-// Invites is used by the invite commands. Every one of them, reading
-// included, is recorded in the audit log.
+// Invites is used by the invite commands and the admin pages. Every change is
+// recorded in the audit log, and so is reading the list from a command.
 type Invites struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	actor string
 }
 
+// NewInvites is for the commands.
 func NewInvites(pool *pgxpool.Pool) *Invites {
-	return &Invites{pool: pool}
+	return &Invites{pool: pool, actor: actorCLI}
+}
+
+// NewAdminInvites is for the admin pages.
+func NewAdminInvites(pool *pgxpool.Pool) *Invites {
+	return &Invites{pool: pool, actor: actorAdmin}
 }
 
 // Create stores a new code. The expiry is worked out by the database, whose
@@ -64,7 +71,7 @@ func (s *Invites) Create(ctx context.Context, n NewInvite) (Invite, error) {
 		if err := tx.QueryRow(ctx, q, n.CodeHash, n.Label, n.MaxUses, n.ExpiresIn.Seconds()).Scan(&out.ID, &out.ExpiresAt); err != nil {
 			return err
 		}
-		return auditInvite(ctx, tx, "invite_create", out.ID)
+		return s.audit(ctx, tx, "invite_create", out.ID)
 	})
 	if err != nil {
 		return Invite{}, fmt.Errorf("create invite: %w", err)
@@ -72,8 +79,8 @@ func (s *Invites) Create(ctx context.Context, n NewInvite) (Invite, error) {
 	return out, nil
 }
 
-func auditInvite(ctx context.Context, tx pgx.Tx, action string, id int64) error {
-	return addAudit(ctx, tx, kindImportant, actorCLI, action, strconv.FormatInt(id, 10), nil)
+func (s *Invites) audit(ctx context.Context, tx pgx.Tx, action string, id int64) error {
+	return addAudit(ctx, tx, kindImportant, s.actor, action, strconv.FormatInt(id, 10), nil)
 }
 
 func (s *Invites) List(ctx context.Context) ([]Invite, error) {
@@ -86,8 +93,10 @@ func (s *Invites) List(ctx context.Context) ([]Invite, error) {
 		FROM invite_codes ORDER BY id`
 	var out []Invite
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := addAudit(ctx, tx, kindImportant, actorCLI, "invite_list", "", nil); err != nil {
-			return err
+		if s.actor == actorCLI {
+			if err := addAudit(ctx, tx, kindImportant, actorCLI, "invite_list", "", nil); err != nil {
+				return err
+			}
 		}
 		rows, err := tx.Query(ctx, q)
 		if err != nil {
@@ -109,10 +118,12 @@ func (s *Invites) List(ctx context.Context) ([]Invite, error) {
 	return out, nil
 }
 
+const revokeInvite = "UPDATE invite_codes SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1"
+
 // Revoke stops a code being used again. Links already made with it carry on
 // working. Revoking twice keeps the first date.
 func (s *Invites) Revoke(ctx context.Context, id int64) error {
-	return s.change(ctx, "invite_revoke", "UPDATE invite_codes SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1", id)
+	return s.change(ctx, "invite_revoke", revokeInvite, id)
 }
 
 // ClearLabel blanks a label at once, for when it names someone who has asked
@@ -130,7 +141,7 @@ func (s *Invites) change(ctx context.Context, action, query string, id int64) er
 		if tag.RowsAffected() == 0 {
 			return ErrInviteNotFound
 		}
-		return auditInvite(ctx, tx, action, id)
+		return s.audit(ctx, tx, action, id)
 	})
 	if err != nil && !errors.Is(err, ErrInviteNotFound) {
 		return fmt.Errorf("%s: %w", action, err)

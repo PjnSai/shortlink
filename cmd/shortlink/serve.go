@@ -70,6 +70,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	links.OnLookup = m.DBLinkLookups.Inc
 	var lookup httpapi.LinkLookup = links
 	var deleter httpapi.LinkDeleter = links
+	var changer httpapi.LinkChanger
 	if cfg.CacheEnabled {
 		rdb, err := cache.NewRedisClient(cfg.RedisURL, cfg.Limits.Cache)
 		if err != nil {
@@ -77,7 +78,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 		}
 		defer func() { _ = rdb.Close() }()
 		c := cache.New(links, rdb, cfg.Limits.Cache, logger, m)
-		lookup, deleter = c, c
+		lookup, deleter, changer = c, c, c
 		// Runs before Redis is closed above.
 		defer func() {
 			closeCtx, cancel := context.WithTimeout(context.Background(), cfg.Limits.Server.ShutdownTimeout)
@@ -85,6 +86,16 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			if err := c.Close(closeCtx); err != nil {
 				logger.Error("stopping the cache", "err", err)
 			}
+		}()
+		recentCtx, stopRecent := context.WithCancel(context.Background())
+		recentDone := make(chan struct{})
+		go func() {
+			c.ClearRecent(recentCtx, links.RecentlyStopped)
+			close(recentDone)
+		}()
+		defer func() {
+			stopRecent()
+			<-recentDone
 		}()
 	} else {
 		logger.Warn("cache is off, every redirect reads the database")
@@ -150,6 +161,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			Lookup:         lookup,
 			Deleter:        deleter,
 			Invites:        inviteMode,
+			Paused:         settings,
 			Key:            keys,
 			KeyWait:        cfg.Limits.Links.KeyCheckWait,
 			Issued:         issued,
@@ -167,10 +179,19 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 				NoAccountHash:     noAccountHash,
 				MaxPasswordChecks: cfg.Limits.Admin.MaxPasswordChecks,
 				SaveTimeout:       cfg.Limits.Admin.SaveTimeout,
+				Links:             links,
+				Invites:           store.NewAdminInvites(pool),
+				Switches:          store.NewAdminSettings(pool),
+				Cache:             changer,
+				InviteUses:        cfg.Limits.Invites.DefaultUses,
+				InviteLife:        cfg.Limits.Invites.ExpireAfter,
+				ReferrerCap:       int64(cfg.Limits.Clicks.NewReferrersPerDay),
+				ListPageSize:      cfg.Limits.Admin.ListPageSize,
 			},
-			StatsDays:    cfg.Limits.Manage.StatsDays,
-			TopReferrers: cfg.Limits.Manage.TopReferrers,
-			CreatorKey:   cfg.IPHashKey,
+			DisabledRetention: cfg.Limits.Cleanup.DisabledRetention,
+			StatsDays:         cfg.Limits.Manage.StatsDays,
+			TopReferrers:      cfg.Limits.Manage.TopReferrers,
+			CreatorKey:        cfg.IPHashKey,
 			Caps: httpapi.LinkCaps{
 				Daily:       cfg.Limits.Links.DailyCap,
 				Stored:      cfg.Limits.Links.StoredCap,

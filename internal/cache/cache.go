@@ -29,7 +29,6 @@ import (
 // Source is the part of the link store the cache sits in front of.
 type Source interface {
 	ByCode(ctx context.Context, code string) (store.Link, error)
-	SetStatus(ctx context.Context, code, status string) error
 	Delete(ctx context.Context, code string, tokenHash []byte) error
 }
 
@@ -197,25 +196,38 @@ func (c *Cache) ForgetMissing(code string) {
 	c.missing.Remove(code)
 }
 
-// SetStatus changes a link in the database, then clears it from the cache.
-// If the database update fails, the cache is left alone.
-func (c *Cache) SetStatus(ctx context.Context, code, status string) error {
-	if err := c.src.SetStatus(ctx, code, status); err != nil {
-		return err
+// Change runs a database change and then clears the links it returns from the
+// cache. They're cleared even if it also returns an error, for when only the
+// reply was lost. cleared is false if Redis may still hold some of them: that
+// doesn't undo the change, and clearing is tried again until it works.
+func (c *Cache) Change(ctx context.Context, change func(ctx context.Context) ([]string, error)) (cleared bool, err error) {
+	codes, err := change(ctx)
+	if len(codes) == 0 {
+		return true, err
 	}
-	err := c.Invalidate(ctx, code)
-	c.clearLater(code)
-	return err
+	left, clearErr := c.invalidateAll(ctx, codes)
+	if clearErr != nil {
+		c.logger.Warn("changed links not cleared from redis yet", "links", len(left), "err", clearErr)
+	}
+	c.clearLater(codes...)
+	return len(left) == 0, err
 }
 
-// Delete removes a link for whoever holds its token. Redis is cleared first:
+// Delete removes a link for whoever holds its token.
+func (c *Cache) Delete(ctx context.Context, code string, tokenHash []byte) error {
+	return c.Remove(ctx, code, func(ctx context.Context) error {
+		return c.src.Delete(ctx, code, tokenHash)
+	})
+}
+
+// Remove clears a link and runs remove to delete it. Redis is cleared first:
 // once the row has gone there'd be nothing left to retry with, and a copy
 // stuck in Redis would keep redirecting for up to a day. The marker left
 // behind stops visitors putting the link back while the row is deleted.
 //
 // Clearing again afterwards covers Redis restarting in between, which loses
 // the marker along with everything else.
-func (c *Cache) Delete(ctx context.Context, code string, tokenHash []byte) error {
+func (c *Cache) Remove(ctx context.Context, code string, remove func(ctx context.Context) error) error {
 	if err := c.Invalidate(ctx, code); err != nil {
 		return fmt.Errorf("%w: %w", ErrNotCleared, err)
 	}
@@ -223,8 +235,8 @@ func (c *Cache) Delete(ctx context.Context, code string, tokenHash []byte) error
 	// after the marker has gone.
 	deleteCtx, cancel := context.WithTimeout(ctx, c.limits.DeleteTimeout)
 	defer cancel()
-	err := c.src.Delete(deleteCtx, code, tokenHash)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDisabled) {
+	err := remove(deleteCtx)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDisabled) || errors.Is(err, store.ErrOnHold) {
 		return err
 	}
 	// After any other error too: the row can be gone when only the reply was
@@ -234,9 +246,9 @@ func (c *Cache) Delete(ctx context.Context, code string, tokenHash []byte) error
 	return err
 }
 
-// clearLater clears a link once more when every lookup that could have read
-// the old row has ended. After that nothing can bring it back.
-func (c *Cache) clearLater(code string) {
+// clearLater clears links once more when every lookup that could have read
+// the old rows has ended. After that nothing can bring them back.
+func (c *Cache) clearLater(codes ...string) {
 	if c.rdb == nil {
 		return
 	}
@@ -249,19 +261,62 @@ func (c *Cache) clearLater(code string) {
 	go func() {
 		defer c.later.Done()
 		time.Sleep(c.limits.ClearAgainAfter)
+		left := codes
 		for {
-			err := c.Invalidate(context.Background(), code)
+			var err error
+			left, err = c.invalidateAll(context.Background(), left)
 			if err == nil {
 				return
 			}
 			select {
 			case <-c.closing:
-				c.logger.Error("stopping before a changed link could be cleared from redis again", "code", code, "err", err)
+				c.logger.Error("stopping before changed links could be cleared from redis again", "links", len(left), "first", left[0], "err", err)
 				return
 			case <-time.After(c.limits.ClearRetry):
 			}
 		}
 	}()
+}
+
+// ClearRecent clears links that were stopped not long before the server
+// started, in case the last one crashed before its second clear. It waits
+// first, for the same reason clearLater does, and keeps trying until it works
+// or ctx ends. recent returns the codes of links stopped within a period.
+func (c *Cache) ClearRecent(ctx context.Context, recent func(ctx context.Context, within time.Duration) ([]string, error)) {
+	if c.rdb == nil {
+		return
+	}
+	// A lookup that was already running can store its copy a little after the
+	// link is stopped, so look back a little further than a copy lasts.
+	within := c.limits.RedisTTL + c.limits.ChangeMarker
+	wait := c.limits.ClearAgainAfter
+	var left []string
+	read := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = c.limits.ClearRetry
+
+		var err error
+		if !read {
+			left, err = recent(ctx, within)
+			read = err == nil
+		}
+		if err == nil {
+			total := len(left)
+			left, err = c.invalidateAll(ctx, left)
+			if err == nil {
+				c.logger.Info("cleared recently stopped links from redis", "links", total)
+				return
+			}
+		}
+		if ctx.Err() == nil {
+			c.logger.Warn("recently stopped links not cleared from redis yet", "err", err)
+		}
+	}
 }
 
 // Close waits for clears that are still due, so stopping the server right
@@ -292,21 +347,43 @@ func (c *Cache) Close(ctx context.Context) error {
 // means Redis may still hold the old copy, so the caller should report it
 // rather than carry on as if it worked.
 func (c *Cache) Invalidate(ctx context.Context, code string) error {
-	c.forget(code)
-	if c.rdb == nil {
-		return nil
+	_, err := c.invalidateAll(ctx, []string{code})
+	return err
+}
+
+// invalidateAll does the same for many links, a batch at a time. It stops at
+// the first batch that fails, since the rest would only time out too, and
+// returns the links that weren't cleared.
+func (c *Cache) invalidateAll(ctx context.Context, codes []string) (left []string, err error) {
+	for _, code := range codes {
+		c.forget(code)
 	}
+	if c.rdb == nil {
+		return nil, nil
+	}
+	for len(codes) > 0 {
+		batch := codes[:min(len(codes), c.limits.ClearBatch)]
+		if err := c.clearRedis(ctx, batch); err != nil {
+			c.redisFailed(err)
+			return codes, fmt.Errorf("clearing cached links: %w", err)
+		}
+		codes = codes[len(batch):]
+	}
+	return nil, nil
+}
+
+func (c *Cache) clearRedis(ctx context.Context, codes []string) error {
 	// Tried even while the breaker is open: a stale copy left in Redis
 	// could outlive the outage by up to a day.
 	ctx, cancel := c.redisContext(ctx)
 	defer cancel()
-	err := c.rdb.Eval(ctx, clearScript, []string{redisKey(code), markerKey(code)},
-		c.limits.ChangeMarker.Milliseconds()).Err()
-	if err != nil {
-		c.redisFailed(err)
-		return fmt.Errorf("clearing cached link: %w", err)
-	}
-	return nil
+	_, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for _, code := range codes {
+			p.Eval(ctx, clearScript, []string{redisKey(code), markerKey(code)}, c.limits.ChangeMarker.Milliseconds())
+		}
+		return nil
+	})
+	return err
 }
 
 // cachedLink is what goes into Redis: only what a redirect and its click

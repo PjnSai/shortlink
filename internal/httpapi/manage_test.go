@@ -363,11 +363,21 @@ func TestConfigRoute(t *testing.T) {
 	mode := &fakeInviteMode{on: true}
 	d := testDeps(nil, newFakeLinks())
 	d.Invites = mode
-	d.RedirectLimit = limits.NewLimiter(2, time.Hour, time.Hour, 100)
+	pause := &fakeControls{}
+	d.Paused = pause
+	d.RedirectLimit = limits.NewLimiter(4, time.Hour, time.Hour, 100)
 	h := NewRouter(d)
 	rec := get(t, h, http.MethodGet, "/api/v1/config")
-	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"invite_required":true}` {
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"invite_required":true,"creation_paused":false}` {
 		t.Errorf("got %d %s", rec.Code, rec.Body.String())
+	}
+	pause.paused = true
+	if rec := get(t, h, http.MethodGet, "/api/v1/config"); !strings.Contains(rec.Body.String(), `"creation_paused":true`) {
+		t.Errorf("paused: %s", rec.Body.String())
+	}
+	pause.err = errors.New("database down")
+	if rec := get(t, h, http.MethodGet, "/api/v1/config"); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "database") {
+		t.Errorf("unreadable pause: %d %s", rec.Code, rec.Body.String())
 	}
 	mode.err = errors.New("database down")
 	if rec := get(t, h, http.MethodGet, "/api/v1/config"); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "database") {

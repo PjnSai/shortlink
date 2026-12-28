@@ -17,6 +17,13 @@ const (
 	codeLength = 24
 )
 
+// Limits on a new code. MaxLabel is the CHECK constraint on the label.
+const (
+	MaxUses  = 1_000_000
+	MaxDays  = 365
+	MaxLabel = 100
+)
+
 // NewCode returns a code to hand out, in groups of four, and the hash to
 // store. The code itself can't be recovered later.
 func NewCode() (code string, hash []byte, err error) {

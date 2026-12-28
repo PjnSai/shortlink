@@ -144,6 +144,11 @@ func TestAppRoleCannotTouchWhatItShouldNot(t *testing.T) {
 		"UPDATE links SET created_at = now()",
 		"UPDATE links SET expires_at = NULL",
 		"UPDATE links SET status = 'active', target_url = 'https://evil.example/'",
+		// The record of a deleted link.
+		"UPDATE deleted_links SET target_url = 'https://nothing.example/'",
+		"INSERT INTO deleted_links (code, target_url, created_at, deleted_at, deleted_by) VALUES ('old0001', 'x', now(), '2020-01-01', 'admin')",
+		"UPDATE unblocked_domains SET domain = 'nothing.example'",
+		"INSERT INTO unblocked_domains (id, domain, added_at, unblocked_at) VALUES (99, 'x', now(), '2020-01-01')",
 		// The account.
 		"UPDATE admin_users SET password_hash = 'mine'",
 		"UPDATE admin_users SET totp_secret_enc = 'mine'",
@@ -177,7 +182,7 @@ func TestAppRoleCannotTouchWhatItShouldNot(t *testing.T) {
 	}
 
 	// What the code does change still works.
-	if err := db.links.SetStatus(ctx, "tgt0001", StatusDisabled); err != nil {
+	if err := db.links.Disable(ctx, "tgt0001", "spam"); err != nil {
 		t.Error(err)
 	}
 	if err := db.links.RotateToken(ctx, "tgt0001", hashOf(1), hashOf(2)); err != nil {

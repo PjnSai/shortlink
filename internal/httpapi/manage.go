@@ -19,6 +19,7 @@ type manageResponse struct {
 	Status    string          `json:"status"`
 	CreatedAt time.Time       `json:"created_at"`
 	ExpiresAt *time.Time      `json:"expires_at"`
+	EraseAt   *time.Time      `json:"erase_at"`
 	Clicks    int64           `json:"total_clicks"`
 	Previews  int64           `json:"total_previews"`
 	Days      []dayCount      `json:"days"`
@@ -63,6 +64,7 @@ func handleManage(d Deps) http.HandlerFunc {
 			Status:    link.Status,
 			CreatedAt: link.CreatedAt,
 			ExpiresAt: link.ExpiresAt,
+			EraseAt:   d.eraseAt(link.DisabledAt, link.HoldUntil),
 			Clicks:    stats.Clicks,
 			Previews:  stats.Previews,
 			Days:      everyDay(from, d.StatsDays, stats.Days),
@@ -103,6 +105,16 @@ func handleDelete(d Deps) http.HandlerFunc {
 		}
 		if err == nil {
 			err = d.Deleter.Delete(r.Context(), code, tokenHash)
+			if errors.Is(err, store.ErrDisabled) {
+				// Disabled since it was read, so read when.
+				if now, readErr := d.Links.ByToken(r.Context(), code, tokenHash); readErr == nil {
+					link = now
+				}
+			}
+		}
+		if errors.Is(err, store.ErrDisabled) {
+			writeDisabled(w, d.eraseAt(link.DisabledAt, link.HoldUntil))
+			return
 		}
 		if err != nil {
 			manageError(w, d, "deleting link", err)
@@ -110,6 +122,20 @@ func handleDelete(d Deps) http.HandlerFunc {
 		}
 		writeNoContent(w)
 	}
+}
+
+type disabledBody struct {
+	errorBody
+	EraseAt *time.Time `json:"erase_at"`
+}
+
+// writeDisabled refuses a delete and says when the link will go anyway.
+func writeDisabled(w http.ResponseWriter, eraseAt *time.Time) {
+	message := "This link has been disabled, so it can't be deleted."
+	if eraseAt != nil {
+		message += " It will be erased after " + eraseAt.UTC().Format("2 January 2006") + "."
+	}
+	writeJSON(w, http.StatusConflict, disabledBody{errorBody{"link_disabled", message}, eraseAt})
 }
 
 type rotateRequest struct {
@@ -170,8 +196,6 @@ func manageError(w http.ResponseWriter, d Deps, doing string, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeNoSuchLink(w)
-	case errors.Is(err, store.ErrDisabled):
-		writeError(w, http.StatusConflict, "link_disabled", "This link has been disabled, so it can't be deleted.")
 	case errors.Is(err, cache.ErrNotCleared):
 		d.Logger.Warn(doing, "err", err)
 		writeUnavailable(w)
@@ -192,9 +216,11 @@ func writeNoContent(w http.ResponseWriter) {
 
 type configResponse struct {
 	InviteRequired bool `json:"invite_required"`
+	CreationPaused bool `json:"creation_paused"`
 }
 
-// handleConfig tells the frontend which fields the create form needs.
+// handleConfig tells the frontend which fields the create form needs, and
+// whether to show it at all.
 func handleConfig(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		required, err := d.Invites.Required(r.Context())
@@ -203,6 +229,12 @@ func handleConfig(d Deps) http.HandlerFunc {
 			writeUnavailable(w)
 			return
 		}
-		writeJSON(w, http.StatusOK, configResponse{InviteRequired: required})
+		paused, err := d.Paused.CreationPaused(r.Context())
+		if err != nil {
+			d.Logger.Error("reading creation pause", "err", err)
+			writeUnavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, configResponse{InviteRequired: required, CreationPaused: paused})
 	}
 }

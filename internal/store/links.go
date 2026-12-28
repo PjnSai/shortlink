@@ -22,6 +22,10 @@ var (
 	// ErrDailyCap and ErrStorageFull mean nothing was written.
 	ErrDailyCap    = errors.New("daily link cap reached")
 	ErrStorageFull = errors.New("stored link cap reached")
+	// So do these two: the admin has paused creating links, or blocked the
+	// domain since it was last checked.
+	ErrPaused  = errors.New("creating links is paused")
+	ErrBlocked = errors.New("domain is blocked")
 )
 
 // Names in daily_counters.
@@ -38,13 +42,18 @@ type Link struct {
 	Status     string
 	CreatedAt  time.Time
 	ExpiresAt  *time.Time
+	// Only ByToken fills these in.
+	DisabledAt *time.Time
+	HoldUntil  *time.Time
 }
 
 type NewLink struct {
-	ID              int64
-	Code            string
-	TargetURL       string
-	TargetHost      string
+	ID         int64
+	Code       string
+	TargetURL  string
+	TargetHost string
+	// Domains are the host and its parents, checked against the blocklist.
+	Domains         []string
 	ManageTokenHash []byte
 	ExpiresAt       *time.Time
 	// CreatorIPHash is the keyed hash from limits.CreatorHash, never an address.
@@ -109,6 +118,9 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		ExpiresAt:  l.ExpiresAt,
 	}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := mayCreate(ctx, tx, l.Domains); err != nil {
+			return err
+		}
 		// Before the counter, so a wrong code never holds up other creates.
 		var inviteID *int64
 		if l.InviteHash != nil {
@@ -136,7 +148,8 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 			Scan(&out.Status, &out.CreatedAt)
 	})
 	if err != nil {
-		if errors.Is(err, ErrDailyCap) || errors.Is(err, ErrStorageFull) || errors.Is(err, ErrInviteInvalid) {
+		if errors.Is(err, ErrDailyCap) || errors.Is(err, ErrStorageFull) || errors.Is(err, ErrInviteInvalid) ||
+			errors.Is(err, ErrPaused) || errors.Is(err, ErrBlocked) {
 			return Link{}, err
 		}
 		var pgErr *pgconn.PgError
@@ -146,6 +159,29 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		return Link{}, fmt.Errorf("insert link: %w", err)
 	}
 	return out, nil
+}
+
+// mayCreate reads the pause switch and the blocklist. Creates share the lock,
+// so they don't hold each other up, but a pause or a domain block waits for
+// the ones already running and stops the rest here.
+func mayCreate(ctx context.Context, tx pgx.Tx, domains []string) error {
+	const q = `
+		SELECT ` + creationPaused + `,
+			EXISTS (SELECT 1 FROM blocked_domains WHERE domain = ANY($1))`
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", createLock); err != nil {
+		return err
+	}
+	var paused, blocked bool
+	if err := tx.QueryRow(ctx, q, domains).Scan(&paused, &blocked); err != nil {
+		return err
+	}
+	switch {
+	case paused:
+		return ErrPaused
+	case blocked:
+		return ErrBlocked
+	}
+	return nil
 }
 
 func (s *Links) ByCode(ctx context.Context, code string) (Link, error) {
@@ -166,19 +202,6 @@ func (s *Links) ByCode(ctx context.Context, code string) (Link, error) {
 		return Link{}, fmt.Errorf("find link: %w", err)
 	}
 	return l, nil
-}
-
-// SetStatus changes whether a link redirects. Anything that caches links has
-// to clear its copy afterwards; cache.Cache.SetStatus does both.
-func (s *Links) SetStatus(ctx context.Context, code, status string) error {
-	tag, err := s.pool.Exec(ctx, "UPDATE links SET status = $2 WHERE code = $1", code, status)
-	if err != nil {
-		return fmt.Errorf("set link status: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // IsBlocked reports whether any of the given domains is in the admin's

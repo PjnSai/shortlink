@@ -188,27 +188,26 @@ func TestLinks(t *testing.T) {
 		wantCheckViolation(t, err)
 	})
 
-	t.Run("set status", func(t *testing.T) {
+	t.Run("disable and enable", func(t *testing.T) {
 		id, _ := s.NextID(ctx)
 		if _, err := s.Insert(ctx, testLink(id, "sts1234"), roomy); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SetStatus(ctx, "sts1234", StatusDisabled); err != nil {
+		if err := s.Disable(ctx, "sts1234", "spam"); err != nil {
 			t.Fatalf("disable: %v", err)
 		}
 		if got, _ := s.ByCode(ctx, "sts1234"); got.Status != StatusDisabled {
 			t.Errorf("status after disable = %q", got.Status)
 		}
-		if err := s.SetStatus(ctx, "sts1234", StatusActive); err != nil {
+		if err := s.Enable(ctx, "sts1234"); err != nil {
 			t.Fatalf("enable: %v", err)
 		}
 		if got, _ := s.ByCode(ctx, "sts1234"); got.Status != StatusActive {
 			t.Errorf("status after enable = %q", got.Status)
 		}
-		if err := s.SetStatus(ctx, "nope123", StatusDisabled); !errors.Is(err, ErrNotFound) {
+		if err := s.Disable(ctx, "nope123", "spam"); !errors.Is(err, ErrNotFound) {
 			t.Errorf("unknown code: error = %v, want ErrNotFound", err)
 		}
-		wantCheckViolation(t, s.SetStatus(ctx, "sts1234", "deleted"))
 	})
 
 	t.Run("lookups are counted", func(t *testing.T) {

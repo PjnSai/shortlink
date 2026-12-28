@@ -68,6 +68,10 @@ type InviteLimits struct {
 // MaxInviteLife is the longest an invite code can last.
 const MaxInviteLife = 365 * 24 * time.Hour
 
+// MaxHold is the longest a disabled link can be kept, counted from when it was
+// disabled. The database has the same limit.
+const MaxHold = 365 * 24 * time.Hour
+
 // The smallest Argon2id settings OWASP recommends when using one lane.
 const (
 	MinArgon2MemoryKiB = 19456
@@ -95,6 +99,7 @@ type AdminLimits struct {
 	MaxVisitors       int           `yaml:"max_visitors"`
 	WaitEntriesPerDay int           `yaml:"wait_entries_per_day"`
 	AuditPageSize     int           `yaml:"audit_page_size"`
+	ListPageSize      int           `yaml:"list_page_size"`
 }
 
 // WaitStep is a wait after Wrong more failures than the step before it.
@@ -126,6 +131,9 @@ type CleanupLimits struct {
 	CreatorHashRetention time.Duration `yaml:"creator_hash_retention"`
 	CounterRetention     time.Duration `yaml:"counter_retention"`
 	InviteLabelRetention time.Duration `yaml:"invite_label_retention"`
+	DisabledRetention    time.Duration `yaml:"disabled_retention"`
+	DeletedRetention     time.Duration `yaml:"deleted_retention"`
+	UnblockedRetention   time.Duration `yaml:"unblocked_retention"`
 }
 
 type ServerLimits struct {
@@ -155,6 +163,7 @@ type CacheLimits struct {
 	ChangeMarker    time.Duration `yaml:"change_marker"`
 	ClearAgainAfter time.Duration `yaml:"clear_again_after"`
 	ClearRetry      time.Duration `yaml:"clear_retry"`
+	ClearBatch      int           `yaml:"clear_batch"`
 	BreakerFailures int           `yaml:"breaker_failures"`
 	BreakerCooldown time.Duration `yaml:"breaker_cooldown"`
 }
@@ -278,6 +287,9 @@ func (l Limits) validate() error {
 		errs = append(errs, errors.New("cache.clear_again_after must be shorter than server.shutdown_timeout"))
 	}
 	positive("cache.clear_retry", l.Cache.ClearRetry)
+	if l.Cache.ClearBatch < 1 {
+		errs = append(errs, errors.New("cache.clear_batch must be at least 1"))
+	}
 	if l.Cache.BreakerFailures < 1 {
 		errs = append(errs, errors.New("cache.breaker_failures must be at least 1"))
 	}
@@ -330,6 +342,15 @@ func (l Limits) validate() error {
 	positive("cleanup.creator_hash_retention", l.Cleanup.CreatorHashRetention)
 	positive("cleanup.counter_retention", l.Cleanup.CounterRetention)
 	positive("cleanup.invite_label_retention", l.Cleanup.InviteLabelRetention)
+	positive("cleanup.unblocked_retention", l.Cleanup.UnblockedRetention)
+	positive("cleanup.disabled_retention", l.Cleanup.DisabledRetention)
+	if l.Cleanup.DisabledRetention >= MaxHold {
+		errs = append(errs, errors.New("cleanup.disabled_retention must be shorter than 8760h (365 days), the longest hold"))
+	}
+	// Until then the record is what a restarted server clears Redis from.
+	if l.Cleanup.DeletedRetention <= l.Cache.RedisTTL+l.Cache.ChangeMarker {
+		errs = append(errs, errors.New("cleanup.deleted_retention must be longer than cache.redis_ttl plus cache.change_marker"))
+	}
 
 	return errors.Join(errs...)
 }
@@ -364,6 +385,7 @@ func (a AdminLimits) validate() []error {
 	need(a.MaxVisitors >= 1, "max_visitors must be at least 1")
 	need(a.WaitEntriesPerDay >= 1, "wait_entries_per_day must be at least 1")
 	need(a.AuditPageSize >= 1 && a.AuditPageSize <= 100, "audit_page_size must be from 1 to 100")
+	need(a.ListPageSize >= 1 && a.ListPageSize <= 100, "list_page_size must be from 1 to 100")
 	return errs
 }
 

@@ -105,6 +105,8 @@ defaults:
     wait_entries_per_day: 200
     # Audit log entries per page.
     audit_page_size: 100
+    # Links and deleted-link records per page.
+    list_page_size: 50
 
   database:
     max_conns: 10
@@ -139,6 +141,9 @@ defaults:
     # that's tried again this often. A server that's stopping waits for it.
     clear_again_after: 6s
     clear_retry: 10s
+    # Links cleared from Redis per call when many change at once. Each call has
+    # to fit in redis_timeout.
+    clear_batch: 100
     # After this many Redis failures in a row, skip Redis for the cooldown.
     breaker_failures: 5
     breaker_cooldown: 30s
@@ -206,6 +211,15 @@ defaults:
     # An invite's label is blanked this long after the code expires or is
     # revoked (90 days), since it may name a person.
     invite_label_retention: 2160h
+    # A disabled link is erased this long after it was disabled (90 days),
+    # unless the admin puts it on hold, which can last up to 365 days.
+    disabled_retention: 2160h
+    # The admin's record of a deleted link (code, destination and dates) is
+    # erased this long after the delete (90 days).
+    deleted_retention: 2160h
+    # The record of a domain that was blocked and then unblocked is erased this
+    # long after it was unblocked (90 days).
+    unblocked_retention: 2160h
 
 production:
   links:

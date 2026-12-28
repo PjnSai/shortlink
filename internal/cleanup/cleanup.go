@@ -19,6 +19,9 @@ const (
 	KindSessions      = "admin_sessions"
 	KindLoginWaits    = "login_waits"
 	KindAudit         = "audit_log"
+	KindDisabled      = "disabled_links"
+	KindDeleted       = "deleted_links"
+	KindUnblocked     = "unblocked_domains"
 )
 
 // Store is what the job needs from store.Links, store.Invites and store.Admin.
@@ -31,6 +34,9 @@ type Store interface {
 	DeleteOldSessions(ctx context.Context, now time.Time) (int64, error)
 	DeleteOldWaits(ctx context.Context, now time.Time) (int64, error)
 	EraseOldAudit(ctx context.Context, batch int) (int64, error)
+	DeleteOldDisabled(ctx context.Context, before, now time.Time, batch int) (int64, error)
+	EraseOldDeleted(ctx context.Context, before time.Time, batch int) (int64, error)
+	EraseOldUnblocked(ctx context.Context, before time.Time, batch int) (int64, error)
 }
 
 // Counters feeds /metrics. metrics.Metrics implements it.
@@ -113,6 +119,12 @@ func (j *Job) RunOnce(ctx context.Context) error {
 	step(KindLoginWaits, n, err)
 	n, err = j.store.EraseOldAudit(ctx, j.limits.BatchSize)
 	step(KindAudit, n, err)
+	n, err = j.store.DeleteOldDisabled(ctx, now.Add(-j.limits.DisabledRetention), now, j.limits.BatchSize)
+	step(KindDisabled, n, err)
+	n, err = j.store.EraseOldDeleted(ctx, now.Add(-j.limits.DeletedRetention), j.limits.BatchSize)
+	step(KindDeleted, n, err)
+	n, err = j.store.EraseOldUnblocked(ctx, now.Add(-j.limits.UnblockedRetention), j.limits.BatchSize)
+	step(KindUnblocked, n, err)
 	if parent.Err() != nil {
 		return nil
 	}

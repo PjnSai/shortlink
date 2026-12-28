@@ -59,6 +59,7 @@ defaults:
     max_visitors: 9999
     wait_entries_per_day: 200
     audit_page_size: 100
+    list_page_size: 50
   database:
     max_conns: 10
     max_conn_idle_time: 1m
@@ -75,6 +76,7 @@ defaults:
     change_marker: 60s
     clear_again_after: 6s
     clear_retry: 10s
+    clear_batch: 100
     breaker_failures: 5
     breaker_cooldown: 30s
   clicks:
@@ -110,6 +112,9 @@ defaults:
     creator_hash_retention: 720h
     counter_retention: 720h
     invite_label_retention: 2160h
+    disabled_retention: 2160h
+    deleted_retention: 2160h
+    unblocked_retention: 2160h
 production:
   server:
     write_timeout: 20s
@@ -305,6 +310,12 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"waits forgotten before they end", strings.Replace(validLimits, "visitor_retention: 169h", "visitor_retention: 25h", 1), "admin.visitor_retention"},
 		{"no visitors kept", strings.Replace(validLimits, "max_visitors: 9999", "max_visitors: 0", 1), "admin.max_visitors"},
 		{"no wait entries", strings.Replace(validLimits, "wait_entries_per_day: 200", "wait_entries_per_day: 0", 1), "admin.wait_entries_per_day"},
+		{"link pages too big", strings.Replace(validLimits, "list_page_size: 50", "list_page_size: 101", 1), "admin.list_page_size"},
+		{"no clear batch", strings.Replace(validLimits, "clear_batch: 100", "clear_batch: 0", 1), "cache.clear_batch"},
+		{"no disabled retention", strings.Replace(validLimits, "disabled_retention: 2160h", "disabled_retention: 0s", 1), "cleanup.disabled_retention"},
+		{"disabled links kept past the longest hold", strings.Replace(validLimits, "disabled_retention: 2160h", "disabled_retention: 8760h", 1), "cleanup.disabled_retention"},
+		{"deleted records gone before redis copies", strings.Replace(validLimits, "deleted_retention: 2160h", "deleted_retention: 24h", 1), "cleanup.deleted_retention"},
+		{"no unblocked retention", strings.Replace(validLimits, "unblocked_retention: 2160h", "unblocked_retention: 0s", 1), "cleanup.unblocked_retention"},
 		{"audit pages too big", strings.Replace(validLimits, "audit_page_size: 100", "audit_page_size: 101", 1), "admin.audit_page_size"},
 		{"missing cache section", validLimits[:strings.Index(validLimits, "  cache:")] + validLimits[strings.Index(validLimits, "production:"):], "cache.l1_entries"},
 	}
@@ -876,6 +887,9 @@ func TestShippedAdminLimits(t *testing.T) {
 		}
 		if l.Cleanup.InviteLabelRetention != 90*24*time.Hour {
 			t.Errorf("%s: invite labels kept %v", env, l.Cleanup.InviteLabelRetention)
+		}
+		if l.Cleanup.DisabledRetention != 90*24*time.Hour || l.Cleanup.DeletedRetention != 90*24*time.Hour || l.Cleanup.UnblockedRetention != 90*24*time.Hour {
+			t.Errorf("%s: disabled links kept %v, deleted records %v", env, l.Cleanup.DisabledRetention, l.Cleanup.DeletedRetention)
 		}
 	}
 }

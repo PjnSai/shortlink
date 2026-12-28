@@ -71,7 +71,7 @@ func New() *Metrics {
 		}, []string{"route"}),
 		CreatesRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "shortlink_creates_refused_total",
-			Help: "Link creations refused by a site-wide cap, the invite check or the key check, by reason.",
+			Help: "Link creations refused by a site-wide cap, a pause, the invite check or the key check, by reason.",
 		}, []string{"reason"}),
 		NeverIssued: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "shortlink_never_issued_codes_total",
