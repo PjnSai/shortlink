@@ -27,6 +27,9 @@ defaults:
     # Fresh ids tried when a generated code is reserved or already taken.
     # Either should be rare; this stops a bug from looping forever.
     create_attempts: 5
+    # Longest one create may take, waits included. After that it's undone and
+    # gets a 503, so a stuck database can't tie up every connection.
+    create_timeout: 4s
     # New links per UTC day and links stored in total, across everyone.
     # Reaching either pauses creating links (503); redirects carry on.
     daily_cap: 10000
@@ -43,7 +46,7 @@ defaults:
     # first check reads every code; later ones read a single row. A create
     # gives up waiting (503) before the check itself does.
     key_check_timeout: 30s
-    key_check_wait: 5s
+    key_check_wait: 3s
 
   manage:
     # Days of clicks and number of referring sites shown on the manage page.
@@ -220,6 +223,9 @@ defaults:
     # The record of a domain that was blocked and then unblocked is erased this
     # long after it was unblocked (90 days).
     unblocked_retention: 2160h
+    # Repeating a create with the same Idempotency-Key gives the first link for
+    # this long after it was made. Then the key's hash is erased.
+    idempotency_retention: 24h
 
 production:
   links:

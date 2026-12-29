@@ -25,13 +25,14 @@ defaults:
   links:
     max_url_length: 2048
     create_attempts: 5
+    create_timeout: 4s
     daily_cap: 10000
     stored_cap: 100000
     expire_after: 0s
     never_issued_margin: 10000
     never_issued_retry: 1m
     key_check_timeout: 30s
-    key_check_wait: 5s
+    key_check_wait: 3s
   manage:
     stats_days: 30
     top_referrers: 10
@@ -115,6 +116,7 @@ defaults:
     disabled_retention: 2160h
     deleted_retention: 2160h
     unblocked_retention: 2160h
+    idempotency_retention: 24h
 production:
   server:
     write_timeout: 20s
@@ -258,7 +260,9 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"clears again after shutdown", strings.Replace(validLimits, "clear_again_after: 6s", "clear_again_after: 1m", 1), "cache.clear_again_after must be shorter"},
 		{"no clear retry", strings.Replace(validLimits, "clear_retry: 10s", "clear_retry: 0s", 1), "cache.clear_retry"},
 		{"no key check timeout", strings.Replace(validLimits, "key_check_timeout: 30s", "key_check_timeout: 0s", 1), "links.key_check_timeout"},
-		{"key check wait too long", strings.Replace(validLimits, "key_check_wait: 5s", "key_check_wait: 10s", 1), "links.key_check_wait"},
+		{"key check wait too long", strings.Replace(validLimits, "key_check_wait: 3s", "key_check_wait: 4s", 1), "links.key_check_wait"},
+		{"no create timeout", strings.Replace(validLimits, "create_timeout: 4s", "create_timeout: 0s", 1), "links.create_timeout"},
+		{"create timeout too long", strings.Replace(validLimits, "create_timeout: 4s", "create_timeout: 10s", 1), "links.create_timeout"},
 		{"no redis timeout", strings.Replace(validLimits, "redis_timeout: 50ms", "redis_timeout: 0s", 1), "cache.redis_timeout"},
 		{"breaker that never opens", strings.Replace(validLimits, "breaker_failures: 5", "breaker_failures: 0", 1), "cache.breaker_failures"},
 		{"no click buffer", strings.Replace(validLimits, "buffer: 100", "buffer: 0", 1), "clicks.buffer"},
@@ -315,6 +319,9 @@ func TestParseLimitsRejects(t *testing.T) {
 		{"no disabled retention", strings.Replace(validLimits, "disabled_retention: 2160h", "disabled_retention: 0s", 1), "cleanup.disabled_retention"},
 		{"disabled links kept past the longest hold", strings.Replace(validLimits, "disabled_retention: 2160h", "disabled_retention: 8760h", 1), "cleanup.disabled_retention"},
 		{"deleted records gone before redis copies", strings.Replace(validLimits, "deleted_retention: 2160h", "deleted_retention: 24h", 1), "cleanup.deleted_retention"},
+		{"no idempotency retention", strings.Replace(validLimits, "idempotency_retention: 24h", "idempotency_retention: 0s", 1), "cleanup.idempotency_retention"},
+		{"keys kept longer than expired links", strings.Replace(validLimits, "idempotency_retention: 24h", "idempotency_retention: 169h", 1), "cleanup.idempotency_retention"},
+		{"keys kept longer than disabled links", strings.Replace(strings.Replace(validLimits, "expired_grace: 168h", "expired_grace: 9000h", 1), "idempotency_retention: 24h", "idempotency_retention: 2161h", 1), "cleanup.idempotency_retention"},
 		{"no unblocked retention", strings.Replace(validLimits, "unblocked_retention: 2160h", "unblocked_retention: 0s", 1), "cleanup.unblocked_retention"},
 		{"audit pages too big", strings.Replace(validLimits, "audit_page_size: 100", "audit_page_size: 101", 1), "admin.audit_page_size"},
 		{"missing cache section", validLimits[:strings.Index(validLimits, "  cache:")] + validLimits[strings.Index(validLimits, "production:"):], "cache.l1_entries"},
@@ -888,8 +895,9 @@ func TestShippedAdminLimits(t *testing.T) {
 		if l.Cleanup.InviteLabelRetention != 90*24*time.Hour {
 			t.Errorf("%s: invite labels kept %v", env, l.Cleanup.InviteLabelRetention)
 		}
-		if l.Cleanup.DisabledRetention != 90*24*time.Hour || l.Cleanup.DeletedRetention != 90*24*time.Hour || l.Cleanup.UnblockedRetention != 90*24*time.Hour {
-			t.Errorf("%s: disabled links kept %v, deleted records %v", env, l.Cleanup.DisabledRetention, l.Cleanup.DeletedRetention)
+		if l.Cleanup.DisabledRetention != 90*24*time.Hour || l.Cleanup.DeletedRetention != 90*24*time.Hour || l.Cleanup.UnblockedRetention != 90*24*time.Hour ||
+			l.Cleanup.IdempotencyRetention != 24*time.Hour || l.Links.CreateTimeout != 4*time.Second {
+			t.Errorf("%s: %+v, create timeout %v", env, l.Cleanup, l.Links.CreateTimeout)
 		}
 	}
 }
