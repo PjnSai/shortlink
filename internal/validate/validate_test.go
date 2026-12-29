@@ -248,3 +248,31 @@ func TestShippedBlocklistLoads(t *testing.T) {
 		t.Error("missing file gave no error")
 	}
 }
+
+// Clean is only for finding a link again, so it has to give the same URL as
+// Check and still refuse everything but the blocklist.
+func TestCleanOnlySkipsTheBlocklist(t *testing.T) {
+	v, err := New(2048, "sho.rt", []string{"blocked.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const raw = " https://WWW.Blocked.example/a?b=c "
+	if _, err := v.Check(raw); err == nil {
+		t.Error("Check let a blocked domain through")
+	}
+	if got, err := v.Clean(raw); err != nil || got.URL != "https://www.blocked.example/a?b=c" {
+		t.Errorf("Clean = %+v, %v", got, err)
+	}
+	checked, err := v.Check("https://Example.com/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleaned, err := v.Clean("https://Example.com/x"); err != nil || cleaned != checked {
+		t.Errorf("Clean = %+v, Check = %+v", cleaned, checked)
+	}
+	for _, bad := range []string{"", "javascript:alert(1)", "http://192.168.1.1/", "http://localhost/", "https://sho.rt/abc1234", "https://a:b@example.com/"} {
+		if _, err := v.Clean(bad); err == nil {
+			t.Errorf("Clean accepted %q", bad)
+		}
+	}
+}

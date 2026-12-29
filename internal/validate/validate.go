@@ -96,7 +96,24 @@ var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64, can wrap a private IPv4 address
 }
 
+// Check decides whether a new link may point at a URL, and returns its cleaned
+// up form.
 func (v *Validator) Check(raw string) (Target, error) {
+	t, err := v.Clean(raw)
+	if err != nil {
+		return Target{}, err
+	}
+	for _, d := range t.Domains() {
+		if v.blocked[d] {
+			return Target{}, notAllowed("Links to this domain can't be shortened.")
+		}
+	}
+	return t, nil
+}
+
+// Clean is Check without the domain blocklist. It's only for comparing a URL
+// with one that was allowed earlier.
+func (v *Validator) Clean(raw string) (Target, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return Target{}, invalid("Enter a link to shorten.")
@@ -163,11 +180,6 @@ func (v *Validator) checkHost(u *url.URL) (string, error) {
 	}
 	if host == v.selfHost {
 		return "", notAllowed("Links to this site can't be shortened.")
-	}
-	for _, d := range (Target{Host: host}).Domains() {
-		if v.blocked[d] {
-			return "", notAllowed("Links to this domain can't be shortened.")
-		}
 	}
 	return host, nil
 }
