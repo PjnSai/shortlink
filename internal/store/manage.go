@@ -118,17 +118,15 @@ func (s *Links) RotateToken(ctx context.Context, code string, oldHash, newHash [
 }
 
 // Delete removes a link and its stats for whoever holds its token, and keeps
-// a record of it for 90 days that only the admin can see. The status is checked in the same statement, so a link disabled a moment
-// earlier is kept. Anything that caches links has to clear its copy too;
-// cache.Cache.Delete does both.
+// a record of it for 90 days that only the admin can see. The status is checked
+// in the same statement, so a link disabled a moment earlier is kept. Anything
+// that caches links has to clear its copy too; cache.Cache.Delete does both.
 func (s *Links) Delete(ctx context.Context, code string, tokenHash []byte) error {
 	const q = `
 		WITH gone AS (
 			DELETE FROM links WHERE code = $1 AND manage_token_hash = $2 AND status <> '` + StatusDisabled + `'
-			RETURNING code, target_url, created_at
-		)
-		INSERT INTO deleted_links (code, target_url, created_at, deleted_by)
-		SELECT code, target_url, created_at, '` + deletedByCreator + `' FROM gone`
+			RETURNING code, target_url, created_at, idempotency_key_hash, '` + deletedByCreator + `' AS deleted_by
+		)` + recordGone
 	var deleted bool
 	// A transaction, so a delete that outlasts ctx is rolled back instead of
 	// finishing later with nobody waiting for it.

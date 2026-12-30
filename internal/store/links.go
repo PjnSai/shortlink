@@ -61,6 +61,10 @@ type NewLink struct {
 	// InviteHash is set when creating needs an invite code. One use of the
 	// code is counted along with the insert.
 	InviteHash []byte
+	// KeyHash is the SHA-256 of the client's Idempotency-Key, if it sent one.
+	// For KeyMaxAge the same key can't make a second link.
+	KeyHash   []byte
+	KeyMaxAge time.Duration
 }
 
 // Caps are checked in the same transaction as the insert.
@@ -96,7 +100,8 @@ func (s *Links) NextID(ctx context.Context) (int64, error) {
 // needed, can be used. Adding to the daily counter locks its row until the
 // transaction ends, so parallel creates take turns and can't overshoot
 // either cap. If anything fails, the counter and the invite code's use count
-// go back to where they were.
+// go back to where they were. ErrKeyUsed means the idempotency key has made a
+// link already.
 func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 	if c.Daily < 1 || c.Stored < 1 {
 		return Link{}, errors.New("insert link: caps must be set")
@@ -106,8 +111,8 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		ON CONFLICT (day, name) DO UPDATE SET value = daily_counters.value + 1
 		RETURNING value`
 	const insert = `
-		INSERT INTO links (id, code, target_url, target_host, manage_token_hash, expires_at, creator_ip_hash, invite_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO links (id, code, target_url, target_host, manage_token_hash, expires_at, creator_ip_hash, invite_id, idempotency_key_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING status, created_at`
 
 	out := Link{
@@ -118,8 +123,20 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		ExpiresAt:  l.ExpiresAt,
 	}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if l.KeyHash != nil {
+			if err := claimKey(ctx, tx, l.KeyHash, l.KeyMaxAge); err != nil {
+				return err
+			}
+		}
 		if err := mayCreate(ctx, tx, l.Domains); err != nil {
 			return err
+		}
+		// After mayCreate's lock: a bulk disable holds that one first and then
+		// locks links, so the other way round could deadlock.
+		if l.KeyHash != nil {
+			if err := freeOldKey(ctx, tx, l.KeyHash); err != nil {
+				return err
+			}
 		}
 		// Before the counter, so a wrong code never holds up other creates.
 		var inviteID *int64
@@ -144,17 +161,22 @@ func (s *Links) Insert(ctx context.Context, l NewLink, c Caps) (Link, error) {
 		if stored >= c.Stored {
 			return ErrStorageFull
 		}
-		return tx.QueryRow(ctx, insert, l.ID, l.Code, l.TargetURL, l.TargetHost, l.ManageTokenHash, l.ExpiresAt, l.CreatorIPHash, inviteID).
+		return tx.QueryRow(ctx, insert, l.ID, l.Code, l.TargetURL, l.TargetHost, l.ManageTokenHash, l.ExpiresAt, l.CreatorIPHash, inviteID, l.KeyHash).
 			Scan(&out.Status, &out.CreatedAt)
 	})
 	if err != nil {
 		if errors.Is(err, ErrDailyCap) || errors.Is(err, ErrStorageFull) || errors.Is(err, ErrInviteInvalid) ||
-			errors.Is(err, ErrPaused) || errors.Is(err, ErrBlocked) {
+			errors.Is(err, ErrPaused) || errors.Is(err, ErrBlocked) || errors.Is(err, ErrKeyUsed) {
 			return Link{}, err
 		}
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "links_code_key" {
-			return Link{}, ErrCodeTaken
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			switch pgErr.ConstraintName {
+			case "links_code_key":
+				return Link{}, ErrCodeTaken
+			case "links_idempotency_key_hash_key":
+				return Link{}, ErrKeyUsed
+			}
 		}
 		return Link{}, fmt.Errorf("insert link: %w", err)
 	}
