@@ -36,12 +36,15 @@ type fakeLinks struct {
 	panicking bool
 	// insertErr is returned by Insert, for the cap errors.
 	insertErr error
-	lastNew   store.NewLink
-	lastCaps  store.Caps
+	// keys is what each idempotency key made, by its hash.
+	keys     map[string]store.FirstLink
+	lastNew  store.NewLink
+	lastCaps store.Caps
 }
 
 func newFakeLinks() *fakeLinks {
-	return &fakeLinks{links: map[string]store.Link{}, hashes: map[string][]byte{}, blocked: map[string]bool{}}
+	return &fakeLinks{links: map[string]store.Link{}, hashes: map[string][]byte{}, blocked: map[string]bool{},
+		keys: map[string]store.FirstLink{}}
 }
 
 func (f *fakeLinks) NextID(context.Context) (int64, error) {
@@ -68,6 +71,12 @@ func (f *fakeLinks) Insert(_ context.Context, l store.NewLink, c store.Caps) (st
 	}
 	link := store.Link{ID: l.ID, Code: l.Code, TargetURL: l.TargetURL, TargetHost: l.TargetHost,
 		Status: store.StatusActive, CreatedAt: time.Now(), ExpiresAt: l.ExpiresAt}
+	if l.KeyHash != nil {
+		if _, ok := f.keys[string(l.KeyHash)]; ok {
+			return store.Link{}, store.ErrKeyUsed
+		}
+		f.keys[string(l.KeyHash)] = store.FirstLink{Link: link, ManageTokenHash: l.ManageTokenHash}
+	}
 	f.links[l.Code] = link
 	f.hashes[l.Code] = l.ManageTokenHash
 	return link, nil
@@ -129,26 +138,28 @@ func testDeps(logs io.Writer, links *fakeLinks) Deps {
 		DB:     &fakeDB{},
 		Links:  links,
 		// Roomy enough that tests about other things never hit them.
-		CreateLimit:       limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
-		RedirectLimit:     limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
-		ManageLimit:       limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
-		Admin:             testAdminDeps(),
-		StatsDays:         30,
-		Paused:            &fakeControls{},
-		DisabledRetention: 90 * 24 * time.Hour,
-		TopReferrers:      10,
-		Invites:           &fakeInviteMode{},
-		Key:               &fakeKeyCheck{},
-		KeyWait:           50 * time.Millisecond,
-		CreatorKey:        testCreatorKey,
-		Caps:              LinkCaps{Daily: 1000, Stored: 1000},
-		Codes:             gen,
-		URLs:              urls,
-		BaseURL:           "https://sho.rt",
-		ReadyTimeout:      50 * time.Millisecond,
-		MaxBodyBytes:      4096,
-		CreateAttempts:    5,
-		Now:               func() time.Time { return fixedNow },
+		CreateLimit:          limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		RedirectLimit:        limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		ManageLimit:          limits.NewLimiter(1000, time.Millisecond, time.Hour, 1000),
+		Admin:                testAdminDeps(),
+		StatsDays:            30,
+		Paused:               &fakeControls{},
+		DisabledRetention:    90 * 24 * time.Hour,
+		TopReferrers:         10,
+		Invites:              &fakeInviteMode{},
+		Key:                  &fakeKeyCheck{},
+		KeyWait:              50 * time.Millisecond,
+		CreateTimeout:        5 * time.Second,
+		IdempotencyRetention: 24 * time.Hour,
+		CreatorKey:           testCreatorKey,
+		Caps:                 LinkCaps{Daily: 1000, Stored: 1000},
+		Codes:                gen,
+		URLs:                 urls,
+		BaseURL:              "https://sho.rt",
+		ReadyTimeout:         50 * time.Millisecond,
+		MaxBodyBytes:         4096,
+		CreateAttempts:       5,
+		Now:                  func() time.Time { return fixedNow },
 	}
 }
 
@@ -418,8 +429,8 @@ func TestStoreErrorsAreHidden(t *testing.T) {
 	h := NewRouter(testDeps(nil, links))
 
 	rec := post(t, h, "application/json", createJSON("https://example.com"))
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("create status = %d, want 500", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "30" {
+		t.Errorf("create status = %d, Retry-After %q; want 503 and 30", rec.Code, rec.Header().Get("Retry-After"))
 	}
 	if strings.Contains(rec.Body.String(), "shortlink_app") || strings.Contains(rec.Body.String(), "password") {
 		t.Errorf("create leaks the error: %s", rec.Body.String())

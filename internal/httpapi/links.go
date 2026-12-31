@@ -30,10 +30,26 @@ type createRequest struct {
 }
 
 type createResponse struct {
-	Code      string     `json:"code"`
-	ShortURL  string     `json:"short_url"`
-	ManageURL string     `json:"manage_url"`
+	Code      string `json:"code"`
+	ShortURL  string `json:"short_url"`
+	ManageURL string `json:"manage_url"`
+	// Status is only ever "disabled" when a create is repeated.
+	Status    string     `json:"status"`
 	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+// created is the reply for a link, without its manage link.
+func (d Deps) created(l store.Link) createResponse {
+	resp := createResponse{Code: l.Code, ShortURL: d.BaseURL + "/" + l.Code, Status: l.Status}
+	if l.ExpiresAt != nil {
+		t := l.ExpiresAt.UTC()
+		resp.ExpiresAt = &t
+	}
+	return resp
+}
+
+func (d Deps) manageURL(code, token string) string {
+	return d.BaseURL + "/manage/" + code + "#" + token
 }
 
 func handleCreate(d Deps) http.HandlerFunc {
@@ -42,148 +58,190 @@ func handleCreate(d Deps) http.HandlerFunc {
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-
-		inviteHash, ok := checkInvite(w, r, d, req.InviteCode)
+		key, ok := idempotencyKey(r)
 		if !ok {
+			d.countRefused("key_invalid")
+			writeError(w, http.StatusBadRequest, "invalid_idempotency_key", "The Idempotency-Key must be one random UUID (version 4).")
 			return
 		}
 
-		target, err := d.URLs.Check(req.URL)
-		if err != nil {
-			var verr *validate.Error
-			if errors.As(err, &verr) {
-				writeError(w, http.StatusBadRequest, verr.Code, verr.Message)
+		// So a stuck database can't hold on to every connection.
+		ctx, cancel := context.WithTimeout(r.Context(), d.CreateTimeout)
+		defer cancel()
+
+		var target string
+		if key != "" {
+			// Without the blocklist: a link made before its domain was added
+			// still has to be found.
+			t, err := d.URLs.Clean(req.URL)
+			if err != nil {
+				refuseURL(w, d, err)
 				return
 			}
-			d.Logger.Error("validating url", "err", err)
-			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
-			return
+			target = t.URL
+			if replay(ctx, w, d, key, target) {
+				return
+			}
 		}
 
-		blocked, err := d.Links.IsBlocked(r.Context(), target.Domains())
-		if err != nil {
-			d.Logger.Error("checking blocklist", "err", err)
-			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
+		resp, refuse := createLink(ctx, d, req, key)
+		if refuse != nil {
+			// The same request may have been answered since the first look.
+			if key == "" || !replay(ctx, w, d, key, target) {
+				refuse(w)
+			}
 			return
 		}
-		if blocked {
-			refuseDomain(w)
-			return
-		}
+		writeJSON(w, http.StatusCreated, resp)
+	}
+}
 
-		if !keyConfirmed(w, r, d) {
-			return
-		}
+// createLink makes a new link. If it can't, it returns what to answer instead.
+func createLink(ctx context.Context, d Deps, req createRequest, key string) (createResponse, func(http.ResponseWriter)) {
+	fail := func(refuse func(http.ResponseWriter)) (createResponse, func(http.ResponseWriter)) {
+		return createResponse{}, refuse
+	}
+	unavailable := func(doing string, err error) (createResponse, func(http.ResponseWriter)) {
+		d.Logger.Error(doing, "err", err)
+		return fail(writeUnavailable)
+	}
 
-		token, tokenHash, err := newManageToken()
-		if err != nil {
-			d.Logger.Error("making manage token", "err", err)
-			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
-			return
-		}
+	inviteHash, refuse := checkInvite(ctx, d, req.InviteCode)
+	if refuse != nil {
+		return fail(refuse)
+	}
 
-		client, ok := limits.Client(r.Context())
-		if !ok {
-			d.Logger.Error("creating link: no client address")
-			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
-			return
-		}
+	target, err := d.URLs.Check(req.URL)
+	if err != nil {
+		return fail(func(w http.ResponseWriter) { refuseURL(w, d, err) })
+	}
+	blocked, err := d.Links.IsBlocked(ctx, target.Domains())
+	if err != nil {
+		return unavailable("checking blocklist", err)
+	}
+	if blocked {
+		return fail(refuseDomain)
+	}
 
-		now := d.Now().UTC()
-		var expires *time.Time
-		if d.Caps.ExpireAfter > 0 {
-			// Postgres keeps microseconds, so the reply matches what's stored.
-			t := now.Add(d.Caps.ExpireAfter).Truncate(time.Microsecond)
-			expires = &t
-		}
+	if err := d.confirmKey(ctx); err != nil {
+		return fail(func(w http.ResponseWriter) { refuseKey(w, d, err) })
+	}
 
-		link, err := insertWithFreshCode(r, d, store.NewLink{
-			TargetURL:       target.URL,
-			TargetHost:      target.Host,
-			Domains:         target.Domains(),
-			ManageTokenHash: tokenHash,
-			ExpiresAt:       expires,
-			CreatorIPHash:   limits.CreatorHash(d.CreatorKey, client),
-			InviteHash:      inviteHash,
-		}, store.Caps{Day: utcDay(now), Daily: d.Caps.Daily, Stored: d.Caps.Stored})
-		switch {
-		case errors.Is(err, store.ErrInviteInvalid):
-			refuseInvite(w, d)
-			return
-		case errors.Is(err, store.ErrBlocked):
-			refuseDomain(w)
-			return
-		case errors.Is(err, store.ErrPaused):
+	client, ok := limits.Client(ctx)
+	if !ok {
+		d.Logger.Error("creating link: no client address")
+		return fail(writeInternal)
+	}
+
+	now := d.Now().UTC()
+	var expires *time.Time
+	if d.Caps.ExpireAfter > 0 {
+		// Postgres keeps microseconds, so the reply matches what's stored.
+		t := now.Add(d.Caps.ExpireAfter).Truncate(time.Microsecond)
+		expires = &t
+	}
+
+	l := store.NewLink{
+		TargetURL:     target.URL,
+		TargetHost:    target.Host,
+		Domains:       target.Domains(),
+		ExpiresAt:     expires,
+		CreatorIPHash: limits.CreatorHash(d.CreatorKey, client),
+		InviteHash:    inviteHash,
+	}
+	if key != "" {
+		l.KeyHash, l.KeyMaxAge = hashIdempotencyKey(key), d.IdempotencyRetention
+	}
+	link, token, err := insertWithFreshCode(ctx, d, l, key, store.Caps{Day: utcDay(now), Daily: d.Caps.Daily, Stored: d.Caps.Stored})
+	switch {
+	case err == nil:
+	case errors.Is(err, store.ErrInviteInvalid):
+		return fail(func(w http.ResponseWriter) { refuseInvite(w, d) })
+	case errors.Is(err, store.ErrBlocked):
+		return fail(refuseDomain)
+	case errors.Is(err, store.ErrPaused):
+		return fail(func(w http.ResponseWriter) {
 			d.countRefused("paused")
 			w.Header().Set("Retry-After", strconv.Itoa(pausedRetry))
 			writeError(w, http.StatusServiceUnavailable, "creation_paused",
 				"Creating new links is paused right now. Existing links still work.")
-			return
-		case errors.Is(err, store.ErrDailyCap):
+		})
+	case errors.Is(err, store.ErrDailyCap):
+		return fail(func(w http.ResponseWriter) {
 			d.countRefused("daily_cap")
 			tomorrow := utcDay(now).AddDate(0, 0, 1)
 			w.Header().Set("Retry-After", retryAfter(tomorrow.Sub(now)))
 			writeError(w, http.StatusServiceUnavailable, "daily_cap_reached",
 				"The daily limit for new links has been reached. Please try again tomorrow.")
-			return
-		case errors.Is(err, store.ErrStorageFull):
+		})
+	case errors.Is(err, store.ErrStorageFull):
+		return fail(func(w http.ResponseWriter) {
 			d.countRefused("storage_full")
 			w.Header().Set("Retry-After", strconv.Itoa(storageFullRetry))
 			writeError(w, http.StatusServiceUnavailable, "storage_full",
 				"No more links can be stored right now. Please try again later.")
-			return
-		}
-		if err != nil {
-			d.Logger.Error("creating link", "err", err)
-			writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
-			return
-		}
-
-		// The cache may have just answered "not found" for this code.
-		if f, ok := d.Lookup.(missingForgetter); ok {
-			f.ForgetMissing(link.Code)
-		}
-
-		writeJSON(w, http.StatusCreated, createResponse{
-			Code:      link.Code,
-			ShortURL:  d.BaseURL + "/" + link.Code,
-			ManageURL: d.BaseURL + "/manage/" + link.Code + "#" + token,
-			ExpiresAt: link.ExpiresAt,
 		})
+	case errors.Is(err, store.ErrKeyUsed):
+		// Normally answered by replay instead.
+		return fail(writeUnavailable)
+	case errors.Is(err, errNoFreeCode), errors.Is(err, codegen.ErrOutOfRange):
+		// Trying again wouldn't help.
+		d.Logger.Error("creating link", "err", err)
+		return fail(writeInternal)
+	default:
+		return unavailable("creating link", err)
 	}
+
+	// The cache may have just answered "not found" for this code.
+	if f, ok := d.Lookup.(missingForgetter); ok {
+		f.ForgetMissing(link.Code)
+	}
+
+	resp := d.created(link)
+	resp.ManageURL = d.manageURL(link.Code, token)
+	return resp, nil
 }
 
-// keyConfirmed refuses to create links with a key that's wrong, or that
-// can't be checked yet.
-func keyConfirmed(w http.ResponseWriter, r *http.Request, d Deps) bool {
-	ctx, cancel := context.WithTimeout(r.Context(), d.KeyWait)
-	defer cancel()
-	if err := d.Key.Confirm(ctx); err != nil {
-		d.countRefused("key_check")
-		d.Logger.Error("creating link: key not confirmed", "err", err)
-		writeUnavailable(w)
-		return false
+// refuseURL says what's wrong with the URL that was sent.
+func refuseURL(w http.ResponseWriter, d Deps, err error) {
+	var verr *validate.Error
+	if errors.As(err, &verr) {
+		writeError(w, http.StatusBadRequest, verr.Code, verr.Message)
+		return
 	}
-	return true
+	d.Logger.Error("validating url", "err", err)
+	writeInternal(w)
+}
+
+// confirmKey fails if CODEGEN_KEY is wrong, or can't be checked yet.
+func (d Deps) confirmKey(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, d.KeyWait)
+	defer cancel()
+	return d.Key.Confirm(ctx)
+}
+
+func refuseKey(w http.ResponseWriter, d Deps, err error) {
+	d.countRefused("key_check")
+	d.Logger.Error("creating link: key not confirmed", "err", err)
+	writeUnavailable(w)
 }
 
 // checkInvite returns the hash to use up along with the insert, or nil when
 // no invite is needed. If the mode can't be read, nothing is created.
-func checkInvite(w http.ResponseWriter, r *http.Request, d Deps, typed string) (hash []byte, ok bool) {
-	required, err := d.Invites.Required(r.Context())
+func checkInvite(ctx context.Context, d Deps, typed string) (hash []byte, refuse func(http.ResponseWriter)) {
+	required, err := d.Invites.Required(ctx)
 	if err != nil {
 		d.Logger.Error("reading invite mode", "err", err)
-		writeUnavailable(w)
-		return nil, false
+		return nil, writeUnavailable
 	}
 	if !required {
-		return nil, true
+		return nil, nil
 	}
-	hash, ok = invites.Hash(typed)
+	hash, ok := invites.Hash(typed)
 	if !ok {
-		refuseInvite(w, d)
+		return nil, func(w http.ResponseWriter) { refuseInvite(w, d) }
 	}
-	return hash, ok
+	return hash, nil
 }
 
 // refuseInvite gives one answer for a code that's missing, wrong, expired,
@@ -226,12 +284,13 @@ var errNoFreeCode = errors.New("no usable code within the attempt limit")
 
 // insertWithFreshCode takes ids from the sequence until one gives a code
 // that isn't reserved and isn't already stored. Codes only clash if
-// CODEGEN_KEY was changed after links were made, so this rarely loops.
-func insertWithFreshCode(r *http.Request, d Deps, l store.NewLink, c store.Caps) (store.Link, error) {
+// CODEGEN_KEY was changed after links were made, so this rarely loops. It also
+// returns the manage token, which depends on the code when there's a key.
+func insertWithFreshCode(ctx context.Context, d Deps, l store.NewLink, key string, c store.Caps) (store.Link, string, error) {
 	for range d.CreateAttempts {
-		id, err := d.Links.NextID(r.Context())
+		id, err := d.Links.NextID(ctx)
 		if err != nil {
-			return store.Link{}, err
+			return store.Link{}, "", err
 		}
 		if d.Issued != nil {
 			d.Issued.Saw(id)
@@ -241,31 +300,36 @@ func insertWithFreshCode(r *http.Request, d Deps, l store.NewLink, c store.Caps)
 			continue
 		}
 		if err != nil {
-			return store.Link{}, err
+			return store.Link{}, "", err
 		}
 
-		l.ID, l.Code = id, code
-		link, err := d.Links.Insert(r.Context(), l, c)
+		var token string
+		if key != "" {
+			token = d.Codes.ManageToken(key, code)
+		} else if token, err = newManageToken(); err != nil {
+			return store.Link{}, "", err
+		}
+		l.ID, l.Code, l.ManageTokenHash = id, code, hashToken(token)
+		link, err := d.Links.Insert(ctx, l, c)
 		if errors.Is(err, store.ErrCodeTaken) {
 			continue
 		}
-		return link, err
+		return link, token, err
 	}
-	return store.Link{}, errNoFreeCode
+	return store.Link{}, "", errNoFreeCode
 }
 
-// newManageToken returns a 256-bit random token and its SHA-256 hash. Only
-// the hash is stored. A fast hash is fine because the token is fully random,
-// so there's nothing to guess.
-func newManageToken() (token string, hash []byte, err error) {
+// newManageToken returns a 256-bit random token.
+func newManageToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "", nil, err
+		return "", err
 	}
-	token = base64.RawURLEncoding.EncodeToString(b)
-	return token, hashToken(token), nil
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+// hashToken is how tokens are stored. A fast hash is fine because they're 256
+// bits that can't be guessed.
 func hashToken(token string) []byte {
 	sum := sha256.Sum256([]byte(token))
 	return sum[:]
