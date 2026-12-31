@@ -34,6 +34,8 @@ const MaxStoredURLLength = 2048
 type LinkLimits struct {
 	MaxURLLength   int `yaml:"max_url_length"`
 	CreateAttempts int `yaml:"create_attempts"`
+	// CreateTimeout covers everything one create does, waits included.
+	CreateTimeout time.Duration `yaml:"create_timeout"`
 	// DailyCap and StoredCap are shared by everyone; reaching either only
 	// pauses creating links, never redirects.
 	DailyCap  int64 `yaml:"daily_cap"`
@@ -134,6 +136,7 @@ type CleanupLimits struct {
 	DisabledRetention    time.Duration `yaml:"disabled_retention"`
 	DeletedRetention     time.Duration `yaml:"deleted_retention"`
 	UnblockedRetention   time.Duration `yaml:"unblocked_retention"`
+	IdempotencyRetention time.Duration `yaml:"idempotency_retention"`
 }
 
 type ServerLimits struct {
@@ -254,8 +257,12 @@ func (l Limits) validate() error {
 	positive("links.never_issued_retry", l.Links.NeverIssuedRetry)
 	positive("links.key_check_timeout", l.Links.KeyCheckTimeout)
 	positive("links.key_check_wait", l.Links.KeyCheckWait)
-	if l.Links.KeyCheckWait >= l.Server.WriteTimeout {
-		errs = append(errs, errors.New("links.key_check_wait must be shorter than server.write_timeout"))
+	positive("links.create_timeout", l.Links.CreateTimeout)
+	if l.Links.CreateTimeout >= l.Server.WriteTimeout {
+		errs = append(errs, errors.New("links.create_timeout must be shorter than server.write_timeout"))
+	}
+	if l.Links.KeyCheckWait >= l.Links.CreateTimeout {
+		errs = append(errs, errors.New("links.key_check_wait must be shorter than links.create_timeout"))
 	}
 
 	if l.Database.MaxConns < 1 {
@@ -346,6 +353,12 @@ func (l Limits) validate() error {
 	positive("cleanup.disabled_retention", l.Cleanup.DisabledRetention)
 	if l.Cleanup.DisabledRetention >= MaxHold {
 		errs = append(errs, errors.New("cleanup.disabled_retention must be shorter than 8760h (365 days), the longest hold"))
+	}
+	positive("cleanup.idempotency_retention", l.Cleanup.IdempotencyRetention)
+	// A link that cleanup deletes doesn't leave its key behind, so the key has
+	// to be forgotten first.
+	if l.Cleanup.IdempotencyRetention > min(l.Cleanup.ExpiredGrace, l.Cleanup.DisabledRetention) {
+		errs = append(errs, errors.New("cleanup.idempotency_retention can't be longer than expired_grace or disabled_retention"))
 	}
 	// Until then the record is what a restarted server clears Redis from.
 	if l.Cleanup.DeletedRetention <= l.Cache.RedisTTL+l.Cache.ChangeMarker {

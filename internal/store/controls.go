@@ -24,6 +24,22 @@ const (
 	deletedByAdmin   = "admin"
 )
 
+// recordGone finishes a query that deletes a link as "gone". It adds the
+// 90-day record and keeps the idempotency key, so repeating the create doesn't
+// bring the link back. It gives one row if a link was deleted.
+const recordGone = `,
+		record AS (
+			INSERT INTO deleted_links (code, target_url, created_at, deleted_by)
+			SELECT code, target_url, created_at, deleted_by FROM gone
+			RETURNING id
+		),
+		used_key AS (
+			INSERT INTO used_idempotency_keys (key_hash, deleted_link_id, made_at)
+			SELECT idempotency_key_hash, record.id, created_at FROM gone, record
+			WHERE idempotency_key_hash IS NOT NULL
+		)
+		SELECT id FROM record`
+
 // createLock is held, shared, by every transaction that creates a link. Taking
 // it alone waits for those to finish and holds up new ones, so none can slip
 // past a pause or a domain block. The number only has to be unique here.
@@ -108,10 +124,8 @@ func (s *Links) DeleteByAdmin(ctx context.Context, code string) error {
 	const q = `
 		WITH gone AS (
 			DELETE FROM links WHERE code = $1 AND hold_until IS NULL
-			RETURNING code, target_url, created_at
-		)
-		INSERT INTO deleted_links (code, target_url, created_at, deleted_by)
-		SELECT code, target_url, created_at, '` + deletedByAdmin + `' FROM gone`
+			RETURNING code, target_url, created_at, idempotency_key_hash, '` + deletedByAdmin + `' AS deleted_by
+		)` + recordGone
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, q, code)
 		if err != nil {

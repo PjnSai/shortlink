@@ -24,6 +24,7 @@ type LinkStore interface {
 	Insert(ctx context.Context, l store.NewLink, c store.Caps) (store.Link, error)
 	ByCode(ctx context.Context, code string) (store.Link, error)
 	IsBlocked(ctx context.Context, domains []string) (bool, error)
+	ByIdempotencyKey(ctx context.Context, keyHash []byte, maxAge time.Duration) (store.FirstLink, error)
 	ByToken(ctx context.Context, code string, tokenHash []byte) (store.Link, error)
 	Stats(ctx context.Context, linkID int64, from time.Time, topReferrers int) (store.Stats, error)
 	RotateToken(ctx context.Context, code string, oldHash, newHash []byte) error
@@ -104,6 +105,10 @@ type Deps struct {
 	Key KeyChecker
 	// KeyWait is how long a create waits for that.
 	KeyWait time.Duration
+	// CreateTimeout is the longest a create may take once it's been read.
+	CreateTimeout time.Duration
+	// IdempotencyRetention is how long an Idempotency-Key is remembered.
+	IdempotencyRetention time.Duration
 	// Issued refuses codes that were never given out. Left nil, every
 	// well-formed code is looked up.
 	Issued *codegen.Issued
@@ -155,6 +160,9 @@ func NewRouter(d Deps) http.Handler {
 	}
 	if d.Key == nil || d.KeyWait <= 0 {
 		panic("httpapi: the key check is required")
+	}
+	if d.CreateTimeout <= 0 || d.IdempotencyRetention <= 0 {
+		panic("httpapi: the create timeout and the idempotency key retention are required")
 	}
 	if !d.Admin.complete() {
 		panic("httpapi: the admin settings are required")
@@ -245,6 +253,10 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 func writeUnavailable(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", unavailableRetry)
 	writeError(w, http.StatusServiceUnavailable, "unavailable", "This isn't available right now. Please try again shortly.")
+}
+
+func writeInternal(w http.ResponseWriter) {
+	writeError(w, http.StatusInternalServerError, "internal", "Something went wrong. Please try again.")
 }
 
 // unavailableRetry is a guess in seconds.

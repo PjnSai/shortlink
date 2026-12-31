@@ -147,6 +147,7 @@ func TestAppRoleCannotTouchWhatItShouldNot(t *testing.T) {
 		// The record of a deleted link.
 		"UPDATE deleted_links SET target_url = 'https://nothing.example/'",
 		"INSERT INTO deleted_links (code, target_url, created_at, deleted_at, deleted_by) VALUES ('old0001', 'x', now(), '2020-01-01', 'admin')",
+		"UPDATE used_idempotency_keys SET made_at = now()",
 		"UPDATE unblocked_domains SET domain = 'nothing.example'",
 		"INSERT INTO unblocked_domains (id, domain, added_at, unblocked_at) VALUES (99, 'x', now(), '2020-01-01')",
 		// The account.

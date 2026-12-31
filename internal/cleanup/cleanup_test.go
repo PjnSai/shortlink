@@ -26,6 +26,7 @@ type fakeStore struct {
 	disabled [2]time.Time
 	deleted  time.Time
 	unblock  time.Time
+	keys     time.Time
 	failOn   string
 	// slow makes DeleteExpired wait until its context ends, like a database
 	// that has stopped answering.
@@ -105,6 +106,11 @@ func (f *fakeStore) EraseOldUnblocked(_ context.Context, before time.Time, _ int
 	return 10, nil
 }
 
+func (f *fakeStore) ClearOldIdempotencyKeys(_ context.Context, before time.Time) (int64, error) {
+	f.keys = before
+	return 11, nil
+}
+
 type fakeCounters struct {
 	mu      sync.Mutex
 	cleaned map[string]int64
@@ -135,6 +141,7 @@ func testLimits() config.CleanupLimits {
 		DisabledRetention:    91 * 24 * time.Hour,
 		DeletedRetention:     92 * 24 * time.Hour,
 		UnblockedRetention:   93 * 24 * time.Hour,
+		IdempotencyRetention: 25 * time.Hour,
 	}
 }
 
@@ -179,6 +186,9 @@ func TestCutoffsComeFromTheRetentionSettings(t *testing.T) {
 	if !s.unblock.Equal(fixedNow.AddDate(0, 0, -93)) {
 		t.Errorf("unblocked domains cutoff = %v", s.unblock)
 	}
+	if !s.keys.Equal(fixedNow.Add(-25*time.Hour)) || c.cleaned[KindIdempotency] != 11 {
+		t.Errorf("idempotency keys cutoff = %v, metrics %v", s.keys, c.cleaned)
+	}
 	if c.cleaned[KindDisabled] != 8 || c.cleaned[KindDeleted] != 9 || c.cleaned[KindUnblocked] != 10 {
 		t.Errorf("link metrics = %v", c.cleaned)
 	}
@@ -196,7 +206,7 @@ func TestOneFailedStepDoesntStopTheRest(t *testing.T) {
 	if err := j.RunOnce(context.Background()); err == nil {
 		t.Error("expected the failure to be returned")
 	}
-	if s.hashes.IsZero() || s.counters.IsZero() || s.labels.IsZero() || s.sessions.IsZero() || s.waits.IsZero() || s.audit == 0 || s.disabled[0].IsZero() || s.deleted.IsZero() || s.unblock.IsZero() {
+	if s.hashes.IsZero() || s.counters.IsZero() || s.labels.IsZero() || s.sessions.IsZero() || s.waits.IsZero() || s.audit == 0 || s.disabled[0].IsZero() || s.deleted.IsZero() || s.unblock.IsZero() || s.keys.IsZero() {
 		t.Error("later steps were skipped after a failure")
 	}
 	if c.failed != 1 {

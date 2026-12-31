@@ -7,6 +7,7 @@
 package codegen
 
 import (
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -45,7 +46,10 @@ var (
 var defaultReserved = []string{"healthz", "metrics", "privacy"}
 
 type Generator struct {
-	key      []byte
+	key []byte
+	// tokenKey is derived from key, so making manage tokens can't weaken the
+	// codes or the other way round.
+	tokenKey []byte
 	reserved map[string]bool
 }
 
@@ -53,8 +57,13 @@ func New(key []byte) (*Generator, error) {
 	if len(key) < MinKeyLength {
 		return nil, fmt.Errorf("key must be at least %d bytes", MinKeyLength)
 	}
+	tokenKey, err := hkdf.Key(sha256.New, key, nil, "shortlink manage token v1", 32)
+	if err != nil {
+		return nil, err
+	}
 	g := &Generator{
 		key:      append([]byte(nil), key...),
+		tokenKey: tokenKey,
 		reserved: make(map[string]bool, len(defaultReserved)),
 	}
 	for _, code := range defaultReserved {
